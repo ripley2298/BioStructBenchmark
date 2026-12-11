@@ -20,6 +20,7 @@ F12 (zero-on-undefined), F14 (RMSD estimators), F15 (insertion codes),
 F17 (dead code / substring match / silent method fallback).
 """
 import argparse
+import json
 import math
 import warnings
 from pathlib import Path
@@ -1443,3 +1444,42 @@ class TestGenuineZeroIsZero:
     def test_backbone_none_exports_as_na(self, tmp_path):
         row = _summary_row_for(rmsd=1.2, backbone_rmsd=None, tmp_path=tmp_path)
         assert 'N/A' in row
+
+
+class TestAnalysisFailureLedger:
+    """Round-3 item 2: a requested analysis that fails is named in the
+    pair's results, accounted in the final summary, and persisted in the
+    batch report — never absorbed silently into a 'Processed' pair."""
+
+    def test_run_analyses_ledgers_requested_failures(self, tmp_path):
+        """Two requested analyses over paths that cannot load: both are
+        recorded as failures; both carry full provenance keys."""
+        import argparse
+        from unittest.mock import patch
+        from io import StringIO
+        from types import SimpleNamespace
+        from biostructbenchmark.__main__ import run_analyses
+        args = SimpleNamespace(verbose=False, quiet=True)
+        flags = {'rmsd': False, 'multi_frame': False, 'curves': False,
+                 'bfactor': True, 'consensus': False, 'mutations': False,
+                 'hbond': True, 'dssr': False, 'visualize': False}
+        with patch('sys.stdout', new_callable=StringIO):
+            results = run_analyses(
+                Path('/nonexistent/pair_exp.pdb'),
+                Path('/nonexistent/pair_pred.pdb'), tmp_path, flags, args)
+        assert results['analyses_requested'] == ['bfactor', 'hbond']
+        assert sorted(results['analysis_failures']) == ['bfactor', 'hbond']
+
+    def test_full_pair_failure_accounted_not_absorbed(self, tmp_path):
+        """The batch report reads the ledger: a pair whose every requested
+        analysis failed shows up per-analysis, not as a clean success."""
+        from biostructbenchmark.__main__ import generate_batch_report
+        all_results = [{'pair': 'p1', 'results': {
+            'analyses_requested': ['hbond'],
+            'analysis_failures': ['hbond'],
+            'hbond': None}}]
+        generate_batch_report(all_results, [], tmp_path)
+        report = json.loads((tmp_path / 'batch_analysis_report.json').read_text())
+        ledger = report['summary']['analysis_failures']['hbond']
+        assert ledger == {'failed_pairs': 1, 'requested_pairs': 1}, \
+            f"batch report does not account the failed analysis: {ledger}"
