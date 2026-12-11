@@ -12,9 +12,8 @@ from pathlib import Path
 
 import pytest
 
-from biostructbenchmark.core import io as core_io
 from biostructbenchmark.core import metrics as core_metrics
-from biostructbenchmark.core.alignment import compare_structures, ResidueRMSD
+from biostructbenchmark.core.alignment import compare_structures
 from biostructbenchmark.core.io import get_structure, validate_file
 
 DATA = Path(__file__).parent / "data"
