@@ -671,12 +671,48 @@ class TestDSSRFixes:
         assert dssr_analyzer._extract_base_pairs(wc) == 2
 
     def test_stacking_distinguishes_missing_from_absent(self, dssr_analyzer):
-        """F5/F12: no 'stacks' section -> None (missing); empty 'stacks'
-        -> 0.0 (measured absence); energies -> mean."""
-        assert dssr_analyzer._extract_stacking_energy({}) is None
-        assert dssr_analyzer._extract_stacking_energy({'stacks': []}) == 0.0
+        """F5/F12 + round-3: no 'stacks' section -> (None, None); empty
+        'stacks' -> (0.0, 'measured', a measured absence); direct energies
+        -> (mean, 'measured')."""
+        assert dssr_analyzer._extract_stacking_energy({}) == (None, None)
+        assert dssr_analyzer._extract_stacking_energy({'stacks': []}) == (0.0, 'measured')
         data = {'stacks': [{'energy': -10.0}, {'energy': -8.0}]}
-        assert dssr_analyzer._extract_stacking_energy(data) == pytest.approx(-9.0)
+        value, provenance = dssr_analyzer._extract_stacking_energy(data)
+        assert value == pytest.approx(-9.0)
+        assert provenance == 'measured'
+
+    def test_stacking_estimates_carry_their_provenance(self, dssr_analyzer):
+        """Round-3 residual: an estimate must be nameable in the output.
+        Overlap-derived, composition-derived, mixed, and measured+estimate
+        means each report what fed them."""
+        overlap, prov = dssr_analyzer._extract_stacking_energy(
+            {'stacks': [{'overlap_area': 20.0}]})
+        assert overlap == pytest.approx(-10.0)
+        assert prov == 'overlap-estimate'
+
+        comp, prov = dssr_analyzer._extract_stacking_energy(
+            {'stacks': [{'num_nts': 2, 'nts_short': 'GG'}]})
+        assert comp == pytest.approx(-12.0)
+        assert prov == 'composition-estimate'
+
+        mixed_value, prov = dssr_analyzer._extract_stacking_energy(
+            {'stacks': [{'energy': -10.0}, {'overlap_area': 20.0}]})
+        assert mixed_value == pytest.approx(-10.0)
+        assert prov == 'measured/overlap-estimate'
+
+    def test_stacking_provenance_reaches_the_export(self, dssr_analyzer):
+        """The compare DataFrame carries a provenance column beside the
+        energy, so an estimate is never indistinguishable from a
+        measurement in the CSV."""
+        from biostructbenchmark.analysis.dssr import DSSRParameters
+        p = DSSRParameters(structure_name='x', structure_type='Experimental',
+                           stacking_energy=-9.5,
+                           stacking_energy_provenance='composition-estimate')
+        row = p.to_dict()
+        assert row['StackingEnergyProvenance'] == 'composition-estimate'
+        absent = DSSRParameters(structure_name='y',
+                                structure_type='Predicted').to_dict()
+        assert absent['StackingEnergyProvenance'] == 'none'
 
     def test_dataset_summary_none_safe(self, tmp_path):
         """F5 end-to-end: a dataset where only base pairs were measured
