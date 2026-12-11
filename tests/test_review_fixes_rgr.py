@@ -1380,3 +1380,30 @@ class TestQualityScaleSingleSource:
         bounds = [b for b, _ in pot.RMSD_QUALITY_BANDS]
         assert bounds == list(RMSD_SCALE_ACCURACY), \
             f"production bands {bounds} diverged from the named scale"
+
+
+def _summary_row_for(rmsd, backbone_rmsd, tmp_path):
+    """Run create_residue_analysis over one synthetic record (its plots
+    go to tmp_path; only the summary CSV here is of interest)."""
+    from types import SimpleNamespace
+    from biostructbenchmark.visualization.residue_plots import \
+        create_residue_analysis
+    rec = SimpleNamespace(residue_id='A:1', chain_id='A', position=1,
+                          rmsd=rmsd, backbone_rmsd=backbone_rmsd,
+                          molecule_type='protein', residue_type='ALA')
+    create_residue_analysis([rec], tmp_path)
+    return (tmp_path / 'residue_summary.csv').read_text().splitlines()[1]
+
+
+class TestGenuineZeroIsZero:
+    """Residuals 2026-12-11 (F18 class, last site): a genuine 0.0 RMSD
+    exports as 0.000, not 'N/A' — only None means undefined."""
+
+    def test_backbone_zero_exports_as_zero(self, tmp_path):
+        row = _summary_row_for(rmsd=1.2, backbone_rmsd=0.0, tmp_path=tmp_path)
+        assert '0.000' in row, f"genuine 0.0 backbone RMSD printed as N/A: {row}"
+        assert 'N/A' not in row
+
+    def test_backbone_none_exports_as_na(self, tmp_path):
+        row = _summary_row_for(rmsd=1.2, backbone_rmsd=None, tmp_path=tmp_path)
+        assert 'N/A' in row
