@@ -7,13 +7,10 @@ import re
 import numpy as np
 import pandas as pd
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, Set
+from typing import Dict, List, Optional, Tuple
 from dataclasses import dataclass, field
-from collections import defaultdict
-import itertools
 
-from Bio.PDB import Structure, Selection, NeighborSearch
-from Bio.PDB.vectors import Vector
+from Bio.PDB import Selection, NeighborSearch
 from biostructbenchmark.core.io import get_structure
 
 
