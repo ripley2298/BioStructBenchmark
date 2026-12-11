@@ -562,25 +562,42 @@ def export_multi_frame_results(result, output_dir: Path, format: str = 'both'):
                 json.dump(summary, f, indent=2, ensure_ascii=False)
 
 
+# Named RMSD quality scales. These are the only two the tool uses; the
+# README documents them from here, and a third unlabeled scale reading
+# 'excellent' at its own boundary (the pre-2026-12-11 state: README said
+# 2.0/3.5/5.0 while these two said 3/5/8 and 2/3/4.5) is the defect that
+# made the published bands disagree. Each is a different measure with a
+# different tolerance, which is why there are two, not one.
+RMSD_SCALE_POSITIONING = (3.0, 5.0, 8.0)
+"""Interface positioning (superposed DNA vs protein frame): excellent < 3 Å
+(Accurate DNA-protein interface prediction), good < 5 Å (minor errors),
+moderate < 8 Å, poor at or beyond."""
+RMSD_SCALE_ACCURACY = (2.0, 3.0, 4.5)
+"""Standalone DNA geometry (superposed DNA RMSD): excellent < 2 Å
+(near-crystallographic), good < 3 Å, moderate < 4.5 Å, poor at or beyond."""
+
+
 def interpret_dna_positioning(rmsd: float) -> str:
-    """Interpret DNA positioning RMSD"""
-    if rmsd < 3.0:
+    """Interpret DNA positioning RMSD on RMSD_SCALE_POSITIONING"""
+    good, moderate, _ = RMSD_SCALE_POSITIONING
+    if rmsd < good:
         return "Excellent - Accurate DNA-protein interface prediction"
-    elif rmsd < 5.0:
+    elif rmsd < moderate:
         return "Good - Minor interface positioning errors"
-    elif rmsd < 8.0:
+    elif rmsd < _:
         return "Moderate - Significant interface errors"
     else:
         return "Poor - DNA positioning is unreliable"
 
 
 def interpret_dna_accuracy(rmsd: float) -> str:
-    """Interpret standalone DNA RMSD"""
-    if rmsd < 2.0:
+    """Interpret standalone DNA RMSD on RMSD_SCALE_ACCURACY"""
+    good, moderate, _ = RMSD_SCALE_ACCURACY
+    if rmsd < good:
         return "Excellent - Near-crystallographic accuracy"
-    elif rmsd < 3.0:
+    elif rmsd < moderate:
         return "Good - Minor geometric distortions"
-    elif rmsd < 4.5:
+    elif rmsd < _:
         return "Moderate - Noticeable structural deviations"
     else:
         return "Poor - Major geometric errors"

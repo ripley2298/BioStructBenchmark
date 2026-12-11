@@ -1350,3 +1350,33 @@ class TestUndefinedPopulations:
         analyzer.structure_data['s4']['features'].pop('skewness')
         with pytest.raises(ValueError, match="missing features .*skewness"):
             analyzer.perform_structure_pca()
+
+
+class TestQualityScaleSingleSource:
+    """Residuals 2026-12-11 (F18): three unlabeled quality scales
+    (README 2/3.5/5 vs positioning 3/5/8 vs accuracy 2/3/4.5). Two named
+    constants are now the only definition, and the CLI interpreters and
+    the production-output script read them."""
+
+    def test_interpreters_use_the_named_constants(self):
+        from biostructbenchmark import cli
+        for interp, scale in ((cli.interpret_dna_positioning,
+                               cli.RMSD_SCALE_POSITIONING),
+                              (cli.interpret_dna_accuracy,
+                               cli.RMSD_SCALE_ACCURACY)):
+            good, moderate, poor = scale
+            label = interp(good - 0.01)
+            assert label.startswith('Excellent'), (interp, scale, label)
+            label = interp(moderate - 0.01)
+            assert label.startswith(('Good', 'Moderate')), (scale, label)
+            assert interp(poor - 0.01).startswith(('Good', 'Moderate'))
+
+    def test_production_script_bands_come_from_the_constants(self):
+        """The production-output bands are derived from
+        RMSD_SCALE_ACCURACY, so a drift between the two is a test failure
+        instead of a third scale."""
+        import production_output_tests as pot
+        from biostructbenchmark.cli import RMSD_SCALE_ACCURACY
+        bounds = [b for b, _ in pot.RMSD_QUALITY_BANDS]
+        assert bounds == list(RMSD_SCALE_ACCURACY), \
+            f"production bands {bounds} diverged from the named scale"
