@@ -1183,3 +1183,77 @@ class TestCriticalInteractionExport:
         HBondAnalyzer()._export_critical_interactions([ci], self._verification(), out)
         data_row = [ln for ln in out.read_text().splitlines() if ln.startswith('B:LYS:42')]
         assert data_row and 'N/A' in data_row[0]
+
+
+# ----------------------------------------------------------------------
+# Residuals 2026-12-11 — tier labels must reach the outputs (F6/F12)
+# ----------------------------------------------------------------------
+
+class TestTierExport:
+
+    def _comparison(self, analyzer):
+        exp = make_bond('A:ARG:10:NZ', 'B:DG:5:O6', 'A:ARG:10', 'B:DG:5', 2.8)
+        loose = make_bond('A:ARG:12:NZ', 'B:DG:7:O6', 'A:ARG:12', 'B:DG:7', 3.0)
+        return analyzer.compare_hydrogen_bonds_with_correspondence(
+            [exp], [loose], {}, tolerance=0.5)
+
+    def test_details_csv_carries_match_tier(self, tmp_path):
+        """Every 'common' row of the details CSV names the tier that made
+        the match; the docstring claimed this and the code did not do it."""
+        analyzer = HBondAnalyzer()
+        comparison = self._comparison(analyzer)
+        out = tmp_path / 'hbond_details.csv'
+        analyzer._export_hbond_details(comparison, out)
+        text = out.read_text()
+        header = text.splitlines()[0]
+        assert 'match_tier' in header, f"tier column missing: {header}"
+        rows = [ln for ln in text.splitlines()[1:] if 'common' in ln]
+        assert rows, "no common-bond rows exported"
+        for row in rows:
+            assert any(t in row for t in ('correspondence',
+                                          'type_and_atom',
+                                          'same_residues', 'exact')), \
+                f"common row without a tier: {row}"
+        assert any('type_and_atom' in ln for ln in rows), (
+            "the loose-tier bond matched on identity, its row must say so")
+
+    def test_unlabeled_common_bond_is_refused(self, tmp_path):
+        """A (exp, pred) pair in common_bonds without a tier is a code
+        bug, not silent output: export refuses."""
+        analyzer = HBondAnalyzer()
+        comparison = self._comparison(analyzer)
+        # Plant an unlabeled pair as an honest bug would
+        exp = make_bond('A:SER:4:OG', 'B:DG:15:O6', 'A:SER:4', 'B:DG:15', 2.8)
+        pred = make_bond('A:SER:4:OG', 'B:DG:15:O6', 'A:SER:4', 'B:DG:15', 2.9)
+        comparison.common_bonds.append((exp, pred))
+        with pytest.raises(ValueError, match="match_tier"):
+            analyzer._export_hbond_details(comparison, tmp_path / 'x.csv')
+
+    def test_chain_csv_carries_correspondence_tier(self, tmp_path):
+        """The per-chain CSV names how each chain's correspondence was
+        established, from the result's tiers."""
+        from biostructbenchmark.core.alignment import (
+            ChainRMSD, AlignmentResult, export_comprehensive_alignment_report)
+        chains = [ChainRMSD('A', 1.0, 10, 12, 'protein', 'direct'),
+                  ChainRMSD('B', 2.0, 20, 24, 'dna', None)]
+        result = AlignmentResult(
+            overall_rmsd=1.5,
+            residue_rmsds=[],
+            chain_rmsds=chains,
+            transformation_matrix=np.eye(4),
+            rotation_matrix=np.eye(3),
+            translation_vector=np.zeros(3),
+            aligned_atom_count=30,
+            reference_frame='global_alignment',
+            aligned_predicted_structure=None,
+            reference_structure=None,
+            correspondence_tiers={'A': 'direct'})
+        out = tmp_path / 'report'
+        export_comprehensive_alignment_report(result, out, 'test')
+        text = (out / 'test_per_chain_rmsd.csv').read_text()
+        assert 'correspondence_tier' in text, "tier column missing from chain CSV"
+        rows = {ln.split(',')[0]: ln for ln in text.splitlines()[1:]}
+        assert 'direct' in rows['A'], f"chain A tier label missing: {rows['A']}"
+        assert 'none' in rows['B'], (
+            f"chain B without a correspondence must export 'none', not "
+            f"an empty field: {rows['B']}")

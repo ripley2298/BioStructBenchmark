@@ -103,13 +103,19 @@ class ResidueRMSD:
         return min_dist
 
 
-@dataclass  
+@dataclass
 class ChainRMSD:
     chain_id: str
     rmsd: float
     atom_count: int
     residue_count: int
     molecule_types: str
+    correspondence_tier: Optional[str] = None
+    """How this chain's residue correspondence was established
+    ('direct' by residue number, 'sequence' by alignment, None when the
+    chain had none). A consumer must be able to tell which (review
+    finding F12/F6: an unlabeled tier silently changes what the RMSD
+    means)."""
 
 
 @dataclass
@@ -124,6 +130,7 @@ class AlignmentResult:
     reference_frame: str
     aligned_predicted_structure: BioStructure
     reference_structure: BioStructure
+    correspondence_tiers: Optional[Dict[str, str]] = None
 
 
 # --- SEQUENCE ALIGNMENT ---
@@ -407,9 +414,13 @@ def align_structures_three_frames(observed: BioStructure, predicted: BioStructur
     
     results = {}
     
-    # Get correspondence maps
-    protein_corr = create_correspondence_map(observed, predicted, 'protein')
-    dna_corr = create_correspondence_map(observed, predicted, 'dna')
+    # Get correspondence maps, with the per-chain tier each was built by
+    # ('direct' numbering or 'sequence' alignment) so results can carry it
+    protein_corr, protein_tiers = create_correspondence_map(
+        observed, predicted, 'protein', return_tiers=True)
+    dna_corr, dna_tiers = create_correspondence_map(
+        observed, predicted, 'dna', return_tiers=True)
+    correspondence_tiers = {**protein_tiers, **dna_tiers}
     
     print(f"Correspondence: {len(protein_corr)} protein, {len(dna_corr)} DNA nucleotides")
     
@@ -457,6 +468,9 @@ def align_structures_three_frames(observed: BioStructure, predicted: BioStructur
             residue_rmsds = calculate_per_residue_rmsds(observed, pred_copy,
                                                       protein_corr, dna_corr)
             chain_rmsds = calculate_per_chain_rmsds_from_residues(residue_rmsds)
+            # Label each chain with how its correspondence was established
+            for chain in chain_rmsds:
+                chain.correspondence_tier = correspondence_tiers.get(chain.chain_id)
 
             # Calculate overall RMSD using weighted average from residue RMSDs (correspondence-based)
             total_sq_diff = 0.0
@@ -489,7 +503,8 @@ def align_structures_three_frames(observed: BioStructure, predicted: BioStructur
                 aligned_atom_count=len(obs_atoms),
                 reference_frame=f"{ref_frame}_alignment",
                 aligned_predicted_structure=pred_copy,
-                reference_structure=observed
+                reference_structure=observed,
+                correspondence_tiers=dict(correspondence_tiers)
             )
         else:
             print(f"Insufficient atoms ({len(obs_atoms)}) for {ref_frame} alignment")
@@ -757,15 +772,18 @@ def export_comprehensive_alignment_report(result: AlignmentResult, output_dir, p
                            rmsd.backbone_rmsd or 'N/A', rmsd.backbone_atom_count or 0,
                            rmsd.molecule_type, result.reference_frame, unit_class])
     
-    # Export per-chain RMSD CSV
+    # Export per-chain RMSD CSV, with the correspondence tier so a reader
+    # can tell a numbering match from a sequence-alignment one
     chain_csv_path = output_dir / f"{prefix}_per_chain_rmsd.csv"
     with open(chain_csv_path, 'w', newline='') as f:
         writer = csv.writer(f)
-        writer.writerow(['chain_id', 'rmsd', 'atom_count', 'residue_count', 
-                        'molecule_types', 'reference_frame'])
+        writer.writerow(['chain_id', 'rmsd', 'atom_count', 'residue_count',
+                        'molecule_types', 'reference_frame', 'correspondence_tier'])
         for chain in result.chain_rmsds:
+            tier = chain.correspondence_tier if chain.correspondence_tier is not None else 'none'
             writer.writerow([chain.chain_id, chain.rmsd, chain.atom_count,
-                           chain.residue_count, chain.molecule_types, result.reference_frame])
+                           chain.residue_count, chain.molecule_types,
+                           result.reference_frame, tier])
     
     # Export summary
     summary_path = output_dir / f"{prefix}_summary.txt"
@@ -779,9 +797,10 @@ def export_comprehensive_alignment_report(result: AlignmentResult, output_dir, p
         f.write("PER-CHAIN RMSD VALUES:\n")
         f.write("----------------------------------------\n")
         for chain in result.chain_rmsds:
+            tier = chain.correspondence_tier if chain.correspondence_tier is not None else 'none'
             f.write(f"Chain {chain.chain_id}: {chain.rmsd:.3f} Å "
                    f"({chain.atom_count} atoms, {chain.residue_count} residues, "
-                   f"{chain.molecule_types})\n")
+                   f"{chain.molecule_types}, correspondence: {tier})\n")
     
     print(f"Exported per-unit RMSD data (residues+bases) to: {csv_path}")
     print(f"Exported per-chain RMSD data to: {chain_csv_path}")

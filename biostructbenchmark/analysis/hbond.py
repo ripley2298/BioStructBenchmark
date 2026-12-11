@@ -779,11 +779,27 @@ class HBondAnalyzer:
         """Export detailed hydrogen bond information"""
         
         data = []
-        
-        # Common bonds
+
+        # Common bonds. Every common bond must carry its match tier
+        # (docstring promise on HBondComparison.match_tiers): a consumer
+        # has to be able to tell a correspondence match from a
+        # type-and-atom fallback one.
         for exp_hb, pred_hb in comparison.common_bonds:
+            match_tier = (
+                comparison.match_tiers.get(exp_hb.bond_id)
+                or comparison.match_tiers.get(f"{exp_hb.bond_id}~loose")
+                or comparison.match_tiers.get(
+                    f"{exp_hb.bond_id}~{pred_hb.bond_id}")
+            )
+            if match_tier is None:
+                raise ValueError(
+                    f"common bond {exp_hb.bond_id} has no match_tier; "
+                    f"(exp, pred) pairs added to common_bonds must be "
+                    f"labeled in match_tiers"
+                )
             data.append({
                 'bond_type': 'common',
+                'match_tier': match_tier,
                 'donor_atom_exp': exp_hb.donor_atom,
                 'acceptor_atom_exp': exp_hb.acceptor_atom,
                 'donor_residue_exp': exp_hb.donor_residue,
