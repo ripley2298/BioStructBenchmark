@@ -5,10 +5,10 @@ dist/
 *.egg-info/
 __pycache__/
 .DS_Store
-.coverage/
 data/.DS_Store
 *.log
-tests/*
+# NOTE: a former `tests/*` line here hid every new file under tests/ from
+# git (doctrine review F18). Only generated outputs are ignored now.
 *.backup
 
 # Root directory ignores
@@ -31,7 +31,9 @@ biostructbenchmark/core/__pycache__/
 
 # biostructbenchmark/visualization directory ignores
 biostructbenchmark/visualization/.DS_Store
-biostructbenchmark/visualization/curves_plots.py
+# NOTE: a tracked source file (curves_plots.py) was listed here; ignoring a
+# tracked file is a landmine (it silently vanishes from `git add` after any
+# re-add), so the line was removed.
 biostructbenchmark/visualization/__pycache__/
 
 # Ignore temp directories
@@ -39,6 +41,8 @@ temp_*/
 test_final_integration_outputs/
 test_structure_output/
 tests/outputs/
+htmlcov/               # pytest-cov HTML report (addopts --cov-report=html)
+test_outputs/          # comprehensive_test.py report directory
 
 # Ignore specific untracked files
 test_single_batch_output/

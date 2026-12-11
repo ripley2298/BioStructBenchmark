@@ -42,6 +42,13 @@ BioStructBenchmark compares experimental DNA-protein complex structures with the
 - **DNA standalone**: Assesses DNA structure independent of protein context
 - **Dual RMSD calculation**: All-atom (primary) + backbone-only (additional) for each frame
 
+> **Design note (2026-12-10):** Multi-frame alignment will be curtailed. For
+> protein-ligand (protein-DNA) complex accuracy, the rational approach is to
+> hold the protein stationary and measure how far the ligand (DNA) is from
+> reality — align-to-protein. The other alignment methods may remain, but as
+> explicitly user-called options rather than defaults. *(Direction recorded
+> 2026-12-10; current behavior and defaults are unchanged.)*
+
 ### 🔬 Critical Functional Residue Interaction Analysis ⭐
 **Verifies ≥3 critical DNA-binding interactions essential for protein-DNA recognition:**
 
@@ -92,24 +99,32 @@ BioStructBenchmark compares experimental DNA-protein complex structures with the
 
 ### Requirements
 
+(Floors mirror `pyproject.toml` — review finding F18 noted the README claiming
+BioPython ≥ 1.79 while the package requires ≥ 1.85.)
+
 - Python 3.8+
-- BioPython ≥ 1.79
-- NumPy ≥ 1.20
+- BioPython ≥ 1.85
+- NumPy ≥ 1.21
 - Pandas ≥ 1.3
-- Matplotlib ≥ 3.4
+- Matplotlib ≥ 3.5
 - SciPy ≥ 1.7
 
 ### Optional Dependencies
 
-- **X3DNA-DSSR** (for critical protein-DNA binding interface analysis) - https://x3dna.org/
-- **py3Dmol** (for interactive 3D visualization)
-- **Seaborn** (for enhanced plotting)
+Installed via extras, e.g. `pip install -e '.[visualization,dna-analysis,pca]'`
+(or `.[all]`). The package imports and runs without them; features that need
+one raise an honest `ImportError` naming the extra.
+
+- **X3DNA-DSSR** (for critical protein-DNA binding interface analysis, `--dssr`) - https://x3dna.org/ — external binary, not a pip extra
+- **Seaborn** + **py3Dmol** (`visualization` extra) — enhanced/interactive plotting
+- **NetworkX** (`dna-analysis` extra) — hydrogen-bond network analysis
+- **scikit-learn** (`pca` extra) — PCA outlier analysis
 
 ### Install from Source
 
 ```bash
-git clone https://github.com/yourusername/biostructbenchmark
-cd biostructbenchmark
+git clone https://github.com/ripley2298/BioStructBenchmark
+cd BioStructBenchmark
 pip install -e .
 ```
 
@@ -117,7 +132,7 @@ pip install -e .
 
 ```bash
 biostructbenchmark --version
-# BioStructBenchmark v0.1.0
+# BioStructBenchmark v0.0.1
 
 # Run tests
 pytest tests/
@@ -303,14 +318,15 @@ Conservation rate: 37.5% (biologically reasonable)
 - **Intelligent structure correspondence**: Maps equivalent residues across numbering schemes
 
 **Key Functions**:
-- `perform_multi_frame_alignment()`: Execute all three reference frame alignments with dual RMSD
+- `align_structures_three_frames(observed, predicted)`: Execute all three reference-frame alignments (each an `AlignmentResult` with dual RMSD), returned as a dict keyed `'global'` / `'protein_centric'` / `'dna_centric'`. (The README previously documented a `perform_multi_frame_alignment()` that does not exist — review finding F10 family.)
+- `compare_structures(observed, predicted)`: Single-frame comparison; takes loaded `Bio.PDB.Structure` objects (raises `TypeError` on paths)
 - `calculate_residue_rmsd()`: Calculate both all-atom and backbone RMSD for each residue/nucleotide
 - `export_residue_rmsd_csv()`: Export dual RMSD data in separate ALL_ATOM_RMSD.csv and BACKBONE_RMSD.csv files
 
 **Key Classes**:
 - `ResidueRMSD`: Enhanced with `backbone_rmsd` and `backbone_atom_count` fields
-- `AlignmentResult`: Multi-frame results with dual RMSD reporting
-- `MultiFrameAlignmentResult`: Complete three-frame analysis
+- `AlignmentResult`: Per-frame results with dual RMSD reporting
+- `MultiFrameResult` (in `biostructbenchmark/__main__.py`): CLI-compatible container exposing `full_structure` / `dna_to_protein` / `dna_to_dna` (the frame mapping was swapped in an earlier version — review finding F7)
 
 #### `metrics.py`
 - **Error decomposition**: Separate translation/rotation components
@@ -365,17 +381,25 @@ Conservation rate: 37.5% (biologically reasonable)
 ### 1. Multi-Frame Alignment with Dual RMSD ⭐
 
 ```python
-# Three reference frames, each with dual RMSD calculation
-result = perform_multi_frame_alignment(exp_path, pred_path)
+from pathlib import Path
+from biostructbenchmark.core.io import get_structure
+from biostructbenchmark.core.alignment import align_structures_three_frames
 
-# All-atom RMSD (primary metric)
-print(f"Full structure all-atom: {result.full_structure.overall_rmsd:.2f} Å")
-print(f"DNA positioning all-atom: {result.dna_to_protein.overall_rmsd:.2f} Å")
-print(f"DNA standalone all-atom: {result.dna_to_dna.overall_rmsd:.2f} Å")
+# Load structures first — the alignment API takes Bio.PDB.Structure objects
+observed = get_structure(Path(exp_path))
+predicted = get_structure(Path(pred_path))
+
+# Three reference frames, each with dual RMSD calculation
+frames = align_structures_three_frames(observed, predicted)
+
+# All-atom RMSD (primary metric) per frame
+print(f"Global all-atom: {frames['global'].overall_rmsd:.2f} Å")
+print(f"DNA positioning (protein frame) all-atom: {frames['protein_centric'].overall_rmsd:.2f} Å")
+print(f"DNA standalone all-atom: {frames['dna_centric'].overall_rmsd:.2f} Å")
 
 # Backbone RMSD (additional metric)
-for residue in result.full_structure.residue_rmsds:
-    if residue.backbone_rmsd:
+for residue in frames['global'].residue_rmsds:
+    if residue.backbone_rmsd is not None:
         print(f"{residue.residue_id}: All-atom={residue.rmsd:.3f}Å, Backbone={residue.backbone_rmsd:.3f}Å")
 ```
 
@@ -510,33 +534,41 @@ grep -v "HOH\|HETATM" input.pdb > cleaned.pdb
 ### Python Integration
 
 ```python
-from biostructbenchmark.core.alignment import perform_multi_frame_alignment
+from pathlib import Path
+from biostructbenchmark.core.io import get_structure
+from biostructbenchmark.core.alignment import (
+    align_structures_three_frames, create_correspondence_map,
+)
 from biostructbenchmark.analysis.hbond import HBondAnalyzer
 from biostructbenchmark.analysis.dssr import analyze_protein_dna_complexes
 
-# Multi-frame alignment with dual RMSD
-result = perform_multi_frame_alignment(
-    experimental_path="exp.pdb",
-    predicted_path="pred.pdb",
-    output_dir="results/"
-)
+exp_path, pred_path = Path("exp.pdb"), Path("pred.pdb")
+observed = get_structure(exp_path)
+predicted = get_structure(pred_path)
 
-# Access dual RMSD results
-for residue in result.full_structure.residue_rmsds:
-    print(f"{residue.residue_id}: All-atom={residue.rmsd:.3f}Å, Backbone={residue.backbone_rmsd:.3f}Å")
+# Multi-frame alignment with dual RMSD (dict keyed by reference frame)
+frames = align_structures_three_frames(observed, predicted)
 
-# Critical interaction analysis
+# Access dual RMSD results per frame
+for residue in frames['global'].residue_rmsds:
+    print(f"{residue.residue_id}: All-atom={residue.rmsd:.3f}Å, Backbone={residue.backbone_rmsd}Å")
+
+# Critical interaction analysis. The correspondence map is keyed/valued by
+# (chain_id, (heteroflag, resseq, icode)) tuples — build it from the loaded
+# structures with create_correspondence_map(observed, predicted, mol_type).
 analyzer = HBondAnalyzer()
+protein_map = create_correspondence_map(observed, predicted, 'protein')
+
 comparison, statistics, critical_interactions, verification = analyzer.analyze_structures_with_correspondence(
-    "experimental.pdb", "predicted.pdb", correspondence_map
+    exp_path, pred_path, protein_map
 )
 
 print(f"Critical interactions requirement: {'PASS' if verification['meets_requirement'] else 'FAIL'}")
 print(f"Conservation rate (vs DNA-binders): {verification['conservation_rate_dna_binders']:.1%}")
 
 # Export comprehensive results
-analyzer.export_results(comparison, statistics, critical_interactions, 
-                       verification, output_dir, pair_id)
+analyzer.export_results(comparison, statistics, critical_interactions,
+                       verification, Path("results/"), pair_id="exp_vs_pred")
 ```
 
 ## Troubleshooting
@@ -614,9 +646,9 @@ If you use BioStructBenchmark in your research, please cite:
 ```bibtex
 @software{biostructbenchmark,
   title = {BioStructBenchmark: A toolkit for benchmarking DNA-protein structure predictions with critical functional residue interaction analysis},
-  author = {Your Name},
+  author = {Kapp, Delta and Esler, Morgan A.},
   year = {2024},
-  url = {https://github.com/yourusername/biostructbenchmark}
+  url = {https://github.com/ripley2298/BioStructBenchmark}
 }
 ```
 
@@ -635,4 +667,4 @@ MIT License - see [LICENSE](LICENSE) file for details.
 
 *Built with coffee, BioPython, and an unhealthy obsession with functional structural accuracy* ☕🧬
 
-For questions, issues, or suggestions, please open an issue on [GitHub](https://github.com/yourusername/biostructbenchmark).
+For questions, issues, or suggestions, please open an issue on [GitHub](https://github.com/ripley2298/BioStructBenchmark/issues).

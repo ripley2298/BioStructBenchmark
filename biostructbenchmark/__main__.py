@@ -179,7 +179,39 @@ def run_analyses(exp_path: Path, pred_path: Path, output_dir: Path,
     return results
 
 
-def run_multi_frame_alignment(exp_path: Path, pred_path: Path, 
+class MultiFrameResult:
+    """Container for three-frame alignment results (CLI-compatible shape).
+
+    Module-level (not nested in run_multi_frame_alignment) so the frame
+    mapping below can be unit-tested directly.
+    """
+
+    def __init__(self, results_dict):
+        self.full_structure = results_dict.get('global')
+        # Frame semantics (alignment.align_structures_three_frames):
+        # 'protein_centric' superposes by protein CA, so DNA deviations
+        # are what it measures → DNA positioned relative to protein.
+        # 'dna_centric' superposes by DNA P-atoms, so the remaining
+        # all-atom DNA deviations measure standalone DNA structure.
+        # These were swapped in an earlier version, so the printed
+        # "DNA STRUCTURE (standalone)" reported the protein frame
+        # (review finding: F7).
+        self.dna_to_protein = results_dict.get('protein_centric')
+        self.dna_to_dna = results_dict.get('dna_centric')
+        self.results_dict = results_dict  # Keep original for exports
+
+    def get_summary(self):
+        """Return summary for aggregation"""
+        return {
+            'global_rmsd': self.full_structure.overall_rmsd if self.full_structure else None,
+            'dna_positioning_rmsd': self.dna_to_protein.overall_rmsd if self.dna_to_protein else None,
+            'dna_structure_rmsd': self.dna_to_dna.overall_rmsd if self.dna_to_dna else None,
+            'aligned_atoms': self.full_structure.aligned_atom_count if self.full_structure else 0,
+            'residue_count': len(self.full_structure.residue_rmsds) if self.full_structure and self.full_structure.residue_rmsds else 0
+        }
+
+
+def run_multi_frame_alignment(exp_path: Path, pred_path: Path,
                              output_dir: Path, args) -> Optional[Dict]:
     """Run multi-frame alignment analysis"""
     try:
@@ -189,36 +221,18 @@ def run_multi_frame_alignment(exp_path: Path, pred_path: Path,
             print_multi_frame_summary,
             export_multi_frame_results
         )
-        
+
         if not args.quiet:
             print("  → Running multi-frame alignment analysis...")
-        
+
         # Determine if we should save aligned structures
         alignment_output = output_dir / "alignments" if args.save_aligned else None
-        
+
         # Load structures and perform alignment
         observed = get_structure(exp_path)
         predicted = get_structure(pred_path)
         results_dict = align_structures_three_frames(observed, predicted)
-        
-        # Create expected object structure for CLI compatibility
-        class MultiFrameResult:
-            def __init__(self, results_dict):
-                self.full_structure = results_dict.get('global')
-                self.dna_to_protein = results_dict.get('dna_centric')  # DNA positioned relative to protein
-                self.dna_to_dna = results_dict.get('protein_centric')  # DNA-to-DNA comparison
-                self.results_dict = results_dict  # Keep original for exports
-                
-            def get_summary(self):
-                """Return summary for aggregation"""
-                return {
-                    'global_rmsd': self.full_structure.overall_rmsd if self.full_structure else None,
-                    'dna_positioning_rmsd': self.dna_to_protein.overall_rmsd if self.dna_to_protein else None,
-                    'dna_structure_rmsd': self.dna_to_dna.overall_rmsd if self.dna_to_dna else None,
-                    'aligned_atoms': self.full_structure.aligned_atom_count if self.full_structure else 0,
-                    'residue_count': len(self.full_structure.residue_rmsds) if self.full_structure and self.full_structure.residue_rmsds else 0
-                }
-        
+
         result = MultiFrameResult(results_dict)
         
         if result:
@@ -228,10 +242,14 @@ def run_multi_frame_alignment(exp_path: Path, pred_path: Path,
             
             # Export results
             export_multi_frame_results(result, output_dir, args.output_format)
-            
-            # Return summary for aggregation
-            return result.get_summary()
-        
+
+            # Return summary for aggregation. '_raw_result' carries the full
+            # result object for visualization; batch-report export strips
+            # underscore-prefixed keys before serializing.
+            summary = result.get_summary()
+            summary['_raw_result'] = result
+            return summary
+
         return None
         
     except ImportError as e:
@@ -250,11 +268,21 @@ def run_basic_rmsd(exp_path: Path, pred_path: Path,
     try:
         from biostructbenchmark.core.alignment import compare_structures
         from biostructbenchmark.core.alignment import export_residue_rmsd_csv
-        
+        from biostructbenchmark.core.io import get_structure
+
         if not args.quiet:
             print(f"  → Running {args.reference_frame} frame RMSD analysis...")
-        
-        result = compare_structures(exp_path, pred_path)
+
+        # compare_structures takes Bio.PDB.Structure objects, not paths; an
+        # earlier version passed the Paths straight through and the default
+        # --rmsd-only run died with a subscript TypeError that the except
+        # clause swallowed into "RMSD analysis failed".
+        observed = get_structure(exp_path)
+        predicted = get_structure(pred_path)
+        if observed is None or predicted is None:
+            raise ValueError(f"Could not load structures from {exp_path} or {pred_path}")
+
+        result = compare_structures(observed, predicted)
         
         if result:
             # Export if requested
@@ -349,13 +377,16 @@ def run_hydrogen_bond_analysis(exp_path: Path, pred_path: Path,
     Returns:
         Optional[Dict]: Analysis summary containing:
             - experimental_bonds: Number of H-bonds in experimental structure
-            - predicted_bonds: Number of H-bonds in predicted structure  
+            - predicted_bonds: Number of H-bonds in predicted structure
             - common_bonds: H-bonds present in both structures (shared/conserved)
             - experimental_only_bonds: H-bonds present only in experimental (missing from prediction)
             - predicted_only_bonds: H-bonds present only in predicted (false positives)
             - prediction_accuracy: Fraction of predicted bonds that are correct (0-1)
             - conservation_rate: Fraction of experimental bonds preserved in prediction (0-1)
             - mean_distance_difference: Average distance difference for common bonds (Å)
+            - critical_interactions_conserved: Conserved critical DNA-binding interactions
+            - critical_interactions_total: Total critical interactions analyzed
+            - critical_interactions_meets_requirement: Whether ≥3 conserved (verification)
             - output_dir: Path to detailed results directory
             
     Exports:
@@ -382,40 +413,60 @@ def run_hydrogen_bond_analysis(exp_path: Path, pred_path: Path,
         if not args.quiet:
             print("  → Analyzing hydrogen bond networks...")
         
-        # Get structural correspondence mapping from alignment system
-        from biostructbenchmark.core.alignment import align_structures_three_frames
+        # Get structural correspondence mapping from the alignment system
+        from biostructbenchmark.core.alignment import create_correspondence_map
         from biostructbenchmark.core.io import get_structure
-        
+
         if not args.quiet:
             print("  → Computing structural correspondence for H-bond matching...")
-            
+
         # Load structures and get correspondence mapping
         observed = get_structure(exp_path)
         predicted = get_structure(pred_path)
-        alignment_results = align_structures_three_frames(observed, predicted)
-        
-        # Extract correspondence from global alignment for H-bond analysis
-        from biostructbenchmark.core.alignment import create_correspondence_map
-        protein_correspondence = create_correspondence_map(observed, predicted, 'protein')
-        dna_correspondence = create_correspondence_map(observed, predicted, 'dna')
-        
-        # Combine correspondence maps
+        if observed is None or predicted is None:
+            raise ValueError(f"Could not load structures from {exp_path} or {pred_path}")
+
+        protein_correspondence, protein_tiers = create_correspondence_map(
+            observed, predicted, 'protein', return_tiers=True)
+        dna_correspondence, dna_tiers = create_correspondence_map(
+            observed, predicted, 'dna', return_tiers=True)
+
+        if not args.quiet:
+            tier_note = ', '.join(f"{mol}:{ch}={t}"
+                                  for mol, tiers in (('protein', protein_tiers), ('dna', dna_tiers))
+                                  for ch, t in tiers.items())
+            print(f"  → Correspondence tiers: {tier_note or 'none'}")
+
+        # Combine correspondence maps (keys are (chain, residue-id) tuples;
+        # a collision would mean protein and DNA share chain+residue identity)
         full_correspondence = {**protein_correspondence, **dna_correspondence}
-        
+        collisions = set(protein_correspondence) & set(dna_correspondence)
+        if collisions:
+            print(f"  ⚠ Correspondence key collision between protein and DNA "
+                  f"for {len(collisions)} residue(s); DNA entries dropped: "
+                  f"{sorted(collisions)[:5]}")
+
         if not args.quiet:
             print(f"  → Found correspondence for {len(full_correspondence)} residue pairs")
-            
-        # Initialize analyzer and run analysis with correspondence
+
+        # Initialize analyzer and run analysis with correspondence.
+        # analyze_structures_with_correspondence returns a 4-tuple
+        # (comparison, statistics, critical_interactions, critical_verification);
+        # an earlier version unpacked it into 2 and the flagship --hbond run
+        # died in the except-clause (review finding: F1).
         analyzer = HBondAnalyzer()
-        comparison, statistics = analyzer.analyze_structures_with_correspondence(
-            exp_path, pred_path, full_correspondence)
-        
-        # Export results
+        (comparison, statistics,
+         critical_interactions, critical_verification) = \
+            analyzer.analyze_structures_with_correspondence(
+                exp_path, pred_path, full_correspondence)
+
+        # Export results (export_results takes all six of these)
         hbond_output = output_dir / "hydrogen_bonds"
         pair_id = f"{exp_path.stem}_vs_{pred_path.stem}"
-        analyzer.export_results(comparison, statistics, hbond_output, pair_id)
-        
-        # Return summary for visualization using correct attribute names  
+        analyzer.export_results(comparison, statistics, critical_interactions,
+                                critical_verification, hbond_output, pair_id)
+
+        # Return summary for visualization using correct attribute names
         return {
             'experimental_bonds': len(comparison.experimental_bonds),
             'predicted_bonds': len(comparison.predicted_bonds),
@@ -425,6 +476,9 @@ def run_hydrogen_bond_analysis(exp_path: Path, pred_path: Path,
             'prediction_accuracy': statistics.prediction_accuracy,
             'conservation_rate': statistics.conservation_rate,
             'mean_distance_difference': statistics.mean_distance_difference,
+            'critical_interactions_conserved': critical_verification['conserved_interactions'],
+            'critical_interactions_total': critical_verification['total_critical_interactions'],
+            'critical_interactions_meets_requirement': critical_verification['meets_requirement'],
             'output_dir': str(hbond_output)
         }
         
@@ -560,9 +614,21 @@ def run_dssr_analysis(exp_path: Path, pred_path: Path,
             elif param == 'BasePairs':
                 exp_val = exp_result.base_pairs
                 pred_val = pred_result.base_pairs
-            
+
+            # Measured values may be missing (None) — report them as missing
+            # rather than crashing or comparing fabrications.
+            if exp_val is None or pred_val is None:
+                comparison_stats[param] = {
+                    'experimental': exp_val,
+                    'predicted': pred_val,
+                    'difference': None,
+                    'flagged': False,
+                    'missing': True
+                }
+                continue
+
             difference = pred_val - exp_val
-            
+
             # Check thresholds
             thresholds = {
                 'Twist(°)': 5.0,
@@ -571,14 +637,15 @@ def run_dssr_analysis(exp_path: Path, pred_path: Path,
                 'BasePairs': 2.0,
                 'StackingEnergy(kcal/mol)': 2.0
             }
-            
+
             flagged = abs(difference) > thresholds.get(param, 0.5)
-            
+
             comparison_stats[param] = {
                 'experimental': exp_val,
                 'predicted': pred_val,
                 'difference': difference,
-                'flagged': flagged
+                'flagged': flagged,
+                'missing': False
             }
         
         # Export results
@@ -590,6 +657,8 @@ def run_dssr_analysis(exp_path: Path, pred_path: Path,
         
         def format_param_value(value, param):
             """Format parameter values with appropriate significant figures"""
+            if value is None:
+                return "N/A"
             if 'BasePairs' in param:
                 return f"{value:.0f}"
             elif 'Twist' in param or 'Energy' in param:
@@ -598,18 +667,25 @@ def run_dssr_analysis(exp_path: Path, pred_path: Path,
                 return f"{value:.2f}"
             else:
                 return f"{value:.2f}"
-        
+
         with open(report_path, 'w') as f:
             f.write("X3DNA-DSSR COMPARISON REPORT\n")
             f.write("Critical Parameters for Protein-DNA Binding Interface\n")
             f.write("=" * 60 + "\n\n")
-            
+
             for param, stats in comparison_stats.items():
+                if stats.get('missing'):
+                    status = "⚠ MISSING DATA"
+                    exp_val = format_param_value(stats['experimental'], param)
+                    pred_val = format_param_value(stats['predicted'], param)
+                    f.write(f"{param:<20}: {exp_val} → {pred_val} {status}\n")
+                    continue
+
                 status = "⚠️ FLAGGED" if stats['flagged'] else "✓ OK"
                 exp_val = format_param_value(stats['experimental'], param)
                 pred_val = format_param_value(stats['predicted'], param)
                 diff_val = f"{stats['difference']:+.1f}" if 'Twist' in param or 'Energy' in param else f"{stats['difference']:+.2f}"
-                
+
                 f.write(f"{param:<20}: {exp_val} → {pred_val} "
                        f"(Δ{diff_val}) {status}\n")
             
@@ -674,9 +750,16 @@ def generate_visualizations(results: Dict, output_dir: Path, args) -> Optional[D
         
         # Get residue RMSD data from different result types
         if 'multi_frame' in results and results['multi_frame']:
-            # Multi-frame results - we need to access the actual result object
-            # This needs to be passed differently from the pipeline
-            pass
+            # Multi-frame results carry the full result object under
+            # '_raw_result'; use the global frame's per-unit data. (This was
+            # a bare 'pass' stub — multi-frame runs produced no residue
+            # visualizations at all, review finding: F16.)
+            raw = results['multi_frame'].get('_raw_result')
+            full_frame = getattr(raw, 'full_structure', None) if raw is not None else None
+            if full_frame is not None and full_frame.residue_rmsds:
+                residue_data = full_frame.residue_rmsds
+                if not args.quiet:
+                    print(f"  ✓ Found {len(residue_data)} structural units for detailed visualization")
         elif 'rmsd' in results and results['rmsd'] and results['rmsd'].get('residue_rmsds'):
             # Single RMSD analysis - extract residue data
             residue_data = results['rmsd']['residue_rmsds']
@@ -744,7 +827,11 @@ def generate_visualizations(results: Dict, output_dir: Path, args) -> Optional[D
                         ax.text(0.1, y_pos - i*0.1, f"✗ {analysis_type.upper()} analysis failed", 
                                fontsize=12, color='red', transform=ax.transAxes)
                 
-                ax.text(0.1, 0.2, 'Note: Detailed residue visualizations require --save-residue-data flag', 
+                # NB: an earlier note here pointed at a '--save-residue-data'
+                # flag that does not exist (review finding: F16). Residue
+                # visualizations are generated automatically whenever
+                # per-residue RMSD data is available.
+                ax.text(0.1, 0.2, 'Note: detailed residue visualizations are generated automatically when per-residue data is available',
                        fontsize=10, style='italic', transform=ax.transAxes)
                 
                 ax.set_xlim(0, 1)
@@ -781,6 +868,16 @@ def generate_visualizations(results: Dict, output_dir: Path, args) -> Optional[D
         return None
 
 
+def _json_safe(obj):
+    """Recursively strip underscore-prefixed keys (raw result objects are not
+    JSON-serializable) so batch reports never fail on internal payload."""
+    if isinstance(obj, dict):
+        return {k: _json_safe(v) for k, v in obj.items() if not k.startswith('_')}
+    if isinstance(obj, (list, tuple)):
+        return [_json_safe(v) for v in obj]
+    return obj
+
+
 def generate_batch_report(all_results: list, failed_pairs: list, output_dir: Path):
     """Generate summary report for batch processing"""
     try:
@@ -790,30 +887,35 @@ def generate_batch_report(all_results: list, failed_pairs: list, output_dir: Pat
                 'successful': len(all_results),
                 'failed': len(failed_pairs)
             },
-            'results': all_results,
+            'results': _json_safe(all_results),
             'failed_pairs': failed_pairs
         }
-        
-        # Calculate aggregate statistics
+
+        # Calculate aggregate statistics.
+        # Two earlier defects: the multi-frame lookup used a key
+        # ('full_structure_rmsd') that get_summary() never produces, so the
+        # mean silently stayed unset; and the truthiness filter ('if r')
+        # dropped legitimate 0.0 RMSD values.
         if all_results:
             rmsds = []
             for result in all_results:
                 if 'results' in result:
                     if 'multi_frame' in result['results'] and result['results']['multi_frame']:
-                        rmsds.append(result['results']['multi_frame'].get('full_structure_rmsd'))
+                        rmsds.append(result['results']['multi_frame'].get('global_rmsd'))
                     elif 'rmsd' in result['results'] and result['results']['rmsd']:
                         rmsds.append(result['results']['rmsd'].get('overall_rmsd'))
-            
+
+            rmsds = [r for r in rmsds if r is not None]
             if rmsds:
                 import numpy as np
-                report['summary']['mean_rmsd'] = float(np.mean([r for r in rmsds if r]))
-                report['summary']['std_rmsd'] = float(np.std([r for r in rmsds if r]))
-        
+                report['summary']['mean_rmsd'] = float(np.mean(rmsds))
+                report['summary']['std_rmsd'] = float(np.std(rmsds))
+
         # Save report
         report_path = output_dir / "batch_analysis_report.json"
         with open(report_path, 'w') as f:
             json.dump(report, f, indent=2)
-        
+
         print(f"\nBatch report saved to: {report_path}")
         
         # Generate DSSR Dataset Summary if DSSR results are available

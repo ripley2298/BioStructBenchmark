@@ -1,5 +1,16 @@
 # BioStructBenchmark Production Output Verification
 
+> **⚠️ RETRACTED — 2026-12-11. Do not cite the claims below.**
+> The "✅ PRODUCTION READY" status and every RMSD quoted here were produced by
+> the correspondence pipeline that the same-day
+> [GAP_TOLERANT_ALGORITHM_RESULTS.md](GAP_TOLERANT_ALGORITHM_RESULTS.md) retracted
+> ("Previous Results (Artificially Low)": ~1.21 Å mean → **5.41 Å** measured).
+> The `tests/outputs/` artifacts this document is about are not present in this
+> tree. Flagged as finding F10 by the 2026-12-10 doctrine review (repo tip
+> 2288384). Kept unaltered for the historical record; none of it has been
+> re-verified against current code. For present behavior, run the test suite
+> and CLI on this checkout.
+
 ## Overview
 This document provides comprehensive verification of BioStructBenchmark production outputs. All outputs are located in `tests/outputs/` and demonstrate the full capabilities of the program.
 

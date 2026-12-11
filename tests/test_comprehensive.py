@@ -1,15 +1,25 @@
 """
 Comprehensive test suite for BioStructBenchmark
-Tests all existing components for functionality and integration
+Tests all existing components for functionality and integration.
+
+Doctrine review 2026-12-10 (finding F11 family): this file was named
+comprehensive_tests.py, which matches NEITHER pytest collection pattern
+(test_*.py, *_test.py) — its 23 tests had never run in any suite execution.
+Renamed to test_comprehensive.py and its stale tests fixed against the
+current API (removed orientation_error, atom-weighted molecule RMSDs,
+full AlignmentResult constructor, phantom is_protein_residue /
+is_dna_residue / calculate_atom_rmsd functions, current CSV column names,
+compare_structures' TypeError guard for paths).
 """
 import argparse
 import pytest
-import tempfile
 import numpy as np
 from pathlib import Path
-from unittest.mock import Mock, patch, MagicMock, mock_open
+from unittest.mock import patch, mock_open
 import json
 import csv
+
+DATA_DIR = Path(__file__).resolve().parent / 'data'
 
 # ============================================================================
 # TEST: biostructbenchmark/core/io.py
@@ -38,9 +48,10 @@ class TestCoreIO:
         pdb_path = Path("test.pdb")
         parser1 = file_parser(pdb_path)
         parser2 = file_parser(Path("another.pdb"))
-        
+
         assert parser1 is parser2  # Should be same cached instance
-        assert ".pdb" in _parsers
+        # Cache is keyed by extension kind without the dot (io.py rewrite)
+        assert "pdb" in _parsers
     
     def test_validate_file_missing(self):
         """Test validation of missing file"""
@@ -49,13 +60,15 @@ class TestCoreIO:
         missing_file = Path("nonexistent.pdb")
         assert validate_file(missing_file) == False
     
-    @pytest.mark.skipif(not Path("tests/data/proteins_pdb/1bom.pdb").exists(),
-                       reason="Test data not available")
     def test_get_structure_valid(self):
-        """Test loading valid structure"""
+        """Test loading valid structure (data ships with the repo; a
+        missing file is a hard error, not a skip)"""
         from biostructbenchmark.core.io import get_structure
-        
-        structure = get_structure(Path("tests/data/proteins_pdb/1bom.pdb"))
+
+        pdb_path = DATA_DIR / 'proteins_pdb' / '1bom.pdb'
+        assert pdb_path.exists(), f"test data missing: {pdb_path}"
+
+        structure = get_structure(pdb_path)
         assert structure is not None
         assert len(list(structure.get_models())) > 0
 
@@ -86,85 +99,69 @@ class TestCoreAlignment:
         assert rmsd.molecule_type == "protein"
     
     def test_alignment_result_dataclass(self):
-        """Test AlignmentResult dataclass"""
-        from biostructbenchmark.core.alignment import AlignmentResult, ResidueRMSD
-        
+        """Test AlignmentResult dataclass (full current constructor)"""
+        from biostructbenchmark.core.alignment import AlignmentResult
+
         result = AlignmentResult(
             overall_rmsd=3.2,
             residue_rmsds=[],
+            chain_rmsds=[],
             transformation_matrix=np.eye(4),
             rotation_matrix=np.eye(3),
             translation_vector=np.zeros(3),
             aligned_atom_count=100,
-            reference_frame="full"
+            reference_frame="full",
+            aligned_predicted_structure=None,
+            reference_structure=None
         )
-        
+
         assert result.overall_rmsd == 3.2
         assert result.aligned_atom_count == 100
         assert result.rotation_matrix.shape == (3, 3)
-    
-    def test_is_protein_residue(self):
-        """Test protein residue identification"""
-        from biostructbenchmark.core.alignment import is_protein_residue
-        
-        # Mock residue
-        mock_residue = Mock()
-        mock_residue.get_resname.return_value = "ALA"
-        assert is_protein_residue(mock_residue) == True
-        
-        mock_residue.get_resname.return_value = "DA"
-        assert is_protein_residue(mock_residue) == False
-    
-    def test_is_dna_residue(self):
-        """Test DNA residue identification"""
-        from biostructbenchmark.core.alignment import is_dna_residue
-        
-        mock_residue = Mock()
-        mock_residue.get_resname.return_value = "DA"
-        assert is_dna_residue(mock_residue) == True
-        
-        mock_residue.get_resname.return_value = "ALA"
-        assert is_dna_residue(mock_residue) == False
-    
-    def test_calculate_atom_rmsd(self):
-        """Test RMSD calculation between atom sets"""
-        from biostructbenchmark.core.alignment import calculate_atom_rmsd
-        
-        # Mock atoms with coordinates
-        atoms1 = [Mock() for _ in range(3)]
-        atoms2 = [Mock() for _ in range(3)]
-        
-        coords1 = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]])
-        coords2 = np.array([[0, 0, 0.5], [1, 0, 0.5], [0, 1, 0.5]])
-        
-        for i, (a1, a2) in enumerate(zip(atoms1, atoms2)):
-            a1.get_coord.return_value = coords1[i]
-            a2.get_coord.return_value = coords2[i]
-        
-        rmsd = calculate_atom_rmsd(atoms1, atoms2)
-        assert abs(rmsd - 0.5) < 0.01  # All atoms shifted by 0.5 in z
-    
+
+    def test_unit_classification_properties(self):
+        """Test protein/DNA unit classification.
+
+        Replaces tests for ``is_protein_residue``/``is_dna_residue``,
+        functions that do not exist in the package (phantoms — the old
+        suite was never collected, so the phantom imports were never
+        exercised). The real API is the molecule_type-driven property
+        pair on ResidueRMSD plus the unit_id/unit_type nomenclature.
+        """
+        from biostructbenchmark.core.alignment import ResidueRMSD
+
+        protein = ResidueRMSD("ALA_10", "ALA", "A", 10, 2.5, 5, "protein")
+        dna = ResidueRMSD("DG_5", "DG", "B", 5, 3.2, 10, "dna")
+
+        assert protein.is_protein and not protein.is_dna
+        assert dna.is_dna and not dna.is_protein
+        # Nomenclature: unit_id/unit_type mirror the structural-unit fields
+        assert protein.unit_id == "ALA_10" and protein.unit_type == "ALA"
+        assert dna.unit_id == "DG_5" and dna.unit_type == "DG"
+
     def test_export_residue_rmsd_csv(self, tmp_path):
-        """Test CSV export functionality"""
+        """Test CSV export functionality (current column names)"""
         from biostructbenchmark.core.alignment import export_residue_rmsd_csv, ResidueRMSD
-        
+
         residue_rmsds = [
             ResidueRMSD("ALA_10", "ALA", "A", 10, 2.5, 5, "protein"),
             ResidueRMSD("DG_5", "DG", "B", 5, 3.2, 10, "dna")
         ]
-        
+
         output_file = tmp_path / "test_rmsd.csv"
         export_residue_rmsd_csv(residue_rmsds, output_file)
-        
+
         assert output_file.exists()
-        
-        # Verify content
+
+        # Verify content (unit_id / all_atom_rmsd / unit_class nomenclature)
         with open(output_file) as f:
             reader = csv.DictReader(f)
             rows = list(reader)
             assert len(rows) == 2
-            assert rows[0]['residue_id'] == "ALA_10"
+            assert rows[0]['unit_id'] == "ALA_10"
             assert rows[1]['molecule_type'] == "dna"
+            assert rows[1]['unit_class'] == "nucleotide"
+            assert float(rows[0]['all_atom_rmsd']) == pytest.approx(2.5)
 
 
 # ============================================================================
@@ -175,19 +172,19 @@ class TestCoreMetrics:
     """Test suite for metrics calculations"""
     
     def test_error_components_dataclass(self):
-        """Test ErrorComponents dataclass"""
+        """Test ErrorComponents dataclass (no fabricated orientation_error)"""
         from biostructbenchmark.core.metrics import ErrorComponents
-        
+
         error = ErrorComponents(
             translation_error=2.0,
-            orientation_error=15.0,
             total_error=3.5,
             translation_vector=np.array([1, 2, 3]),
             rotation_angle=30.0
         )
-        
+
         assert error.translation_error == 2.0
         assert error.rotation_angle == 30.0
+        assert not hasattr(error, 'orientation_error')
     
     def test_calculate_residue_statistics(self):
         """Test statistical calculations"""
@@ -237,9 +234,12 @@ class TestCoreMetrics:
         ]
         
         protein_rmsd, dna_rmsd = calculate_molecule_specific_rmsd(residue_rmsds)
-        
-        assert protein_rmsd == 2.5  # (2.0 + 3.0) / 2
-        assert dna_rmsd == 4.5      # (4.0 + 5.0) / 2
+
+        # Atom-weighted RMSD (the fixed estimator), not the plain mean:
+        # protein: sqrt((5*2.0^2 + 5*3.0^2) / 10) = sqrt(6.5)
+        # dna:     sqrt((10*4.0^2 + 10*5.0^2) / 20) = sqrt(20.5)
+        assert protein_rmsd == pytest.approx(6.5 ** 0.5)
+        assert dna_rmsd == pytest.approx(20.5 ** 0.5)
 
 
 # ============================================================================
@@ -340,36 +340,53 @@ class TestIntegration:
     """Integration tests for component interactions"""
     
     @pytest.mark.integration
-    def test_full_pipeline_mock(self, tmp_path):
-        """Test full pipeline with mocked structures"""
-        from biostructbenchmark.core.alignment import compare_structures
+    def test_full_pipeline_contracts(self, tmp_path):
+        """Full-pipeline contracts, asserted instead of mocked away.
+
+        The old version patched get_structure and passed file *paths* to
+        compare_structures behind an ``if result:`` guard — vacuous (the
+        fixed compare_structures raises TypeError on paths) and it could
+        never fail. Now: the real guards are pinned, and report generation
+        runs for real on the minimal pair.
+        """
+        from biostructbenchmark.core.alignment import compare_structures, ResidueRMSD
+        from biostructbenchmark.core.io import get_structure
         from biostructbenchmark.visualization.structure import StructureVisualizer
-        
-        # Create mock PDB files
-        pdb_content = """ATOM      1  CA  ALA A  10       0.000   0.000   0.000  1.00 20.00           C
-ATOM      2  CA  GLY A  11       3.800   0.000   0.000  1.00 20.00           C
-END"""
-        
+
+        pdb_content = ("ATOM      1  CA  ALA A  10       0.000   0.000   0.000  1.00 20.00           C\n"
+                       "ATOM      2  CA  GLY A  11       3.800   0.000   0.000  1.00 20.00           C\n"
+                       "END\n")
         obs_file = tmp_path / "observed.pdb"
         pred_file = tmp_path / "predicted.pdb"
-        
         obs_file.write_text(pdb_content)
         pred_file.write_text(pdb_content)
-        
-        # Test alignment
-        with patch('biostructbenchmark.core.io.get_structure') as mock_get:
-            mock_struct = MagicMock()
-            mock_get.return_value = mock_struct
-            
-            result = compare_structures(obs_file, pred_file)
-            
-            if result:
-                # Test visualization
-                viz = StructureVisualizer()
-                output_dir = tmp_path / "results"
-                viz.create_report(obs_file, pred_file, result.residue_rmsds, output_dir)
-                
-                assert output_dir.exists()
+
+        # 1. Paths are not structures — the TypeError guard fires
+        with pytest.raises(TypeError):
+            compare_structures(obs_file, pred_file)
+
+        # 2. A 2-atom pair cannot build a reference frame — honest error,
+        #    not fabricated zeros (F12 contract)
+        observed = get_structure(obs_file)
+        predicted = get_structure(pred_file)
+        assert observed is not None and predicted is not None
+        with pytest.raises(ValueError):
+            compare_structures(observed, predicted)
+
+        # 3. Report generation runs for real on per-unit data
+        viz = StructureVisualizer()
+        output_dir = tmp_path / "results"
+        rmsd_data = [
+            ResidueRMSD("ALA_10", "ALA", "A", 10, 2.0, 5, "protein"),
+            ResidueRMSD("DG_5", "DG", "B", 5, 3.0, 10, "dna"),
+        ]
+        viz.create_report(obs_file, pred_file, rmsd_data, output_dir)
+
+        assert (output_dir / "alignment.png").exists()
+        assert (output_dir / "summary.json").exists()
+        summary = json.loads((output_dir / "summary.json").read_text())
+        assert summary['overall']['count'] == 2
+        assert summary['overall']['mean'] == pytest.approx(2.5)
     
     @pytest.mark.integration
     def test_cli_to_alignment(self, tmp_path):

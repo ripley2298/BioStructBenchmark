@@ -167,7 +167,7 @@ class TestPy3DmolVisualization:
     """Test py3Dmol visualization backend"""
     
     @patch('biostructbenchmark.visualization.structure.PY3DMOL_AVAILABLE', True)
-    @patch('biostructbenchmark.visualization.structure.py3Dmol')
+    @patch('biostructbenchmark.visualization.structure.py3Dmol', create=True)  # create=True: py3dmol is an optional extra, so the module attribute may not exist
     def test_visualize_py3dmol(self, mock_py3dmol, tmp_path):
         """Test py3Dmol visualization"""
         # Create mock view
@@ -192,7 +192,7 @@ class TestPy3DmolVisualization:
         mock_view.setBackgroundColor.assert_called_once_with('white')
     
     @patch('biostructbenchmark.visualization.structure.PY3DMOL_AVAILABLE', True)
-    @patch('biostructbenchmark.visualization.structure.py3Dmol')
+    @patch('biostructbenchmark.visualization.structure.py3Dmol', create=True)  # create=True: py3dmol is an optional extra, so the module attribute may not exist
     def test_visualize_py3dmol_with_rmsd(self, mock_py3dmol, tmp_path):
         """Test py3Dmol visualization with RMSD coloring"""
         mock_view = MagicMock()
@@ -217,7 +217,7 @@ class TestPy3DmolVisualization:
         assert mock_view.setStyle.called
     
     @patch('biostructbenchmark.visualization.structure.PY3DMOL_AVAILABLE', True)
-    @patch('biostructbenchmark.visualization.structure.py3Dmol')
+    @patch('biostructbenchmark.visualization.structure.py3Dmol', create=True)  # create=True: py3dmol is an optional extra, so the module attribute may not exist
     def test_save_html(self, mock_py3dmol, tmp_path):
         """Test HTML output generation"""
         mock_view = MagicMock()

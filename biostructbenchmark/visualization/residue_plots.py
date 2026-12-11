@@ -154,7 +154,11 @@ class ResidueVisualizer:
         
         # Box plot for chain comparison
         chains, rmsds = zip(*chain_rmsds.items())
-        ax.boxplot(rmsds, labels=chains)
+        # boxplot(labels=...) was removed in matplotlib 3.9 (renamed to
+        # tick_labels); set the tick labels separately so this works on
+        # matplotlib 3.5 through current.
+        ax.boxplot(rmsds)
+        ax.set_xticks(range(1, len(chains) + 1), chains)
         
         ax.set_xlabel('Chain ID')
         ax.set_ylabel('RMSD (Å)')
@@ -348,7 +352,9 @@ class ResidueVisualizer:
         if impact_by_type:
             # Box plot of impact scores by type
             types, impacts = zip(*impact_by_type.items())
-            ax.boxplot(impacts, labels=types)
+            # See plot_chain_comparison: labels= was removed in matplotlib 3.9.
+            ax.boxplot(impacts)
+            ax.set_xticks(range(1, len(types) + 1), types)
             ax.set_ylabel('Impact Score')
             ax.set_title('Mutation Impact by Type', fontweight='bold')
             ax.grid(True, alpha=0.3)

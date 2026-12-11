@@ -46,7 +46,23 @@ def validate_file_path(path_str: str) -> Path:
 
 
 def get_version() -> str:
-    """Get package version from __init__.py or pyproject.toml"""
+    """Get package version.
+
+    Order: installed-distribution metadata (importlib.metadata) -> the
+    package's ``__version__`` -> reading ``__init__.py`` -> ``'0.0.0'``
+    (honest unknown). The previous final fallback returned a hardcoded
+    version number that does not exist (the package is 0.0.1) — a
+    fabricated version string (review finding F18 family).
+    """
+    try:
+        from importlib.metadata import version as _meta_version, PackageNotFoundError
+        try:
+            return _meta_version('biostructbenchmark')
+        except PackageNotFoundError:
+            pass
+    except ImportError:  # Python < 3.8 (not supported, but never crash)
+        pass
+
     try:
         # Try to import from package
         import biostructbenchmark
@@ -54,7 +70,7 @@ def get_version() -> str:
             return biostructbenchmark.__version__
     except ImportError:
         pass
-    
+
     # Fallback to reading from file
     try:
         init_file = Path(__file__).parent / "__init__.py"
@@ -65,8 +81,8 @@ def get_version() -> str:
                         return line.split("=")[1].strip().strip('"\'')
     except Exception:
         pass
-    
-    return "0.1.0"  # Default version
+
+    return "0.0.0"  # Honest unknown — never a plausible-looking fabrication
 
 
 def find_structure_files(directory: Path) -> List[Path]:
@@ -314,9 +330,16 @@ def validate_arguments(args: argparse.Namespace) -> argparse.Namespace:
     # Create output directory
     args.output.mkdir(parents=True, exist_ok=True)
     
-    # Detect available CPU cores
+    # --parallel is accepted for backward compatibility, but batch
+    # processing is sequential: nothing reads this value. Warn honestly
+    # when the user explicitly asked for parallelism instead of silently
+    # ignoring the request (review finding F16).
     if args.parallel is None:
         args.parallel = min(4, os.cpu_count() or 1)
+    else:
+        print(f"Warning: --parallel is accepted but batch processing is "
+              f"sequential; the requested value ({args.parallel}) is ignored",
+              file=sys.stderr)
     
     # Set export flags based on options
     if args.export_all:
@@ -603,129 +626,19 @@ def print_multi_frame_summary(result):
 
 # Main execution function
 def main():
-    """Main execution function with multi-frame support"""
-    args = arg_parser()
-    analysis_flags = get_analysis_flags(args)
-    
-    # Print header if not quiet
-    if not args.quiet:
-        print(f"BioStructBenchmark v{get_version()}")
-        print("=" * 70)
-    
-    # Get structure pairs
-    structure_pairs = get_structure_pairs(args)
-    
-    if not structure_pairs:
-        print("Error: No structure pairs to analyze", file=sys.stderr)
-        return 1
-    
-    # Process each pair
-    for exp_path, pred_path in structure_pairs:
-        if args.verbose:
-            print(f"\nProcessing: {exp_path.name} vs {pred_path.name}")
-        
-        # Create output subdirectory for this pair
-        pair_output = args.output / f"{exp_path.stem}_vs_{pred_path.stem}"
-        pair_output.mkdir(parents=True, exist_ok=True)
-        
-        # Multi-frame alignment
-        if analysis_flags['multi_frame']:
-            from biostructbenchmark.core.alignment import perform_multi_frame_alignment
-            
-            if not args.quiet:
-                print("\nPerforming multi-frame alignment analysis...")
-            
-            # Determine if we should save aligned structures
-            alignment_output = pair_output / "alignments" if args.save_aligned else None
-            
-            result = perform_multi_frame_alignment(
-                exp_path, pred_path, alignment_output
-            )
-            
-            if result:
-                # Print summary
-                if not args.quiet:
-                    print_multi_frame_summary(result)
-                
-                # Export results
-                export_multi_frame_results(result, pair_output, args.output_format)
-                
-                # Visualization if requested
-                if analysis_flags['visualize']:
-                    try:
-                        from biostructbenchmark.visualization.residue_plots import PublicationPlotter
-                        plotter = PublicationPlotter()
-                        
-                        # Create multi-frame dashboard
-                        data_dict = {
-                            'rmsd': result.full_structure.residue_rmsds,
-                            'dna_positioning': result.dna_to_protein.residue_rmsds,
-                            'dna_standalone': result.dna_to_dna.residue_rmsds
-                        }
-                        
-                        plotter.summary_dashboard(
-                            data_dict,
-                            pair_output / "multi_frame_dashboard.png"
-                        )
-                        
-                        if not args.quiet:
-                            print(f"Saved visualization to {pair_output / 'multi_frame_dashboard.png'}")
-                    except ImportError:
-                        print("Warning: Visualization module not available")
-        
-        # Single-frame alignment (backward compatibility)
-        elif analysis_flags['rmsd_only'] or args.reference_frame != 'multi':
-            from biostructbenchmark.core.alignment import compare_structures
-            
-            if not args.quiet:
-                print(f"\nPerforming {args.reference_frame} frame alignment...")
-            
-            result = compare_structures(exp_path, pred_path)
-            
-            if result:
-                if not args.quiet:
-                    print(f"Overall RMSD: {result.overall_rmsd:.2f} Å")
-                    print(f"Aligned atoms: {result.aligned_atom_count}")
-                
-                # Export basic results
-                if args.output_format in ['csv', 'both']:
-                    from biostructbenchmark.core.alignment import export_residue_rmsd_csv
-                    export_residue_rmsd_csv(
-                        result.residue_rmsds,
-                        pair_output / "rmsd_analysis.csv",
-                        args.reference_frame
-                    )
-        
-        # Additional analyses
-        if analysis_flags['curves']:
-            if not args.quiet:
-                print("\nPerforming CURVES+ analysis...")
-            # Import and run CURVES+ analysis
-            try:
-                from biostructbenchmark.analysis.curves import run_curves_analysis
-                curves_result = run_curves_analysis(exp_path, pred_path, pair_output)
-                if not args.quiet and curves_result:
-                    print("CURVES+ analysis complete")
-            except ImportError:
-                print("Warning: CURVES+ module not available")
-        
-        if analysis_flags['bfactor']:
-            if not args.quiet:
-                print("\nAnalyzing B-factors...")
-            try:
-                from biostructbenchmark.analysis.bfactor import analyze_bfactors
-                bfactor_result = analyze_bfactors(exp_path, pred_path, pair_output)
-                if not args.quiet and bfactor_result:
-                    print("B-factor analysis complete")
-            except ImportError:
-                print("Warning: B-factor module not available")
-    
-    if not args.quiet:
-        print("\n" + "=" * 70)
-        print(f"Analysis complete! Results saved to: {args.output}")
-        print("=" * 70)
-    
-    return 0
+    """Legacy CLI entry point — delegates to the maintained console script.
+
+    The console-script target is biostructbenchmark.__main__:main (see
+    pyproject.toml [project.scripts]). This function used to carry a
+    divergent, broken copy of the orchestration: it imported a nonexistent
+    ``perform_multi_frame_alignment`` from core.alignment, and passed file
+    paths straight to ``compare_structures`` (which requires loaded
+    Bio.PDB.Structure objects), so both of its main analysis paths failed
+    while the real entry point worked. One implementation, one behavior
+    (review findings F16/F17 family).
+    """
+    from biostructbenchmark.__main__ import main as _console_main
+    return _console_main()
 
 
 if __name__ == "__main__":

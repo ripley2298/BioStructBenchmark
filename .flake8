@@ -1,0 +1,25 @@
+# Flake8 configuration.
+#
+# This config used to live under [tool.flake8] in pyproject.toml, where flake8
+# never reads it (flake8 has no TOML support; it reads .flake8 / setup.cfg /
+# tox.ini). Migrated here verbatim so it is actually applied
+# (doctrine review 2026-12-10, finding F18).
+#
+# Note: E501 (line length) is in extend-ignore, which supersedes
+# max-line-length above — line length is NOT enforced, as in the original
+# config. Remove E501 from extend-ignore to enforce the 88-column limit.
+[flake8]
+max-line-length = 88
+extend-ignore = E203, W503, E501
+exclude =
+    .git,
+    __pycache__,
+    docs/source/conf.py,
+    old,
+    build,
+    dist,
+    .eggs,
+    *.egg
+per-file-ignores =
+    # Allow unused imports in __init__.py
+    __init__.py:F401

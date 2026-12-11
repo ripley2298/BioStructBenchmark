@@ -1,4 +1,16 @@
 # Real Data Batch Analysis Results
+
+> **⚠️ RETRACTED — 2026-12-11. Do not cite the claims below.**
+> The headline numbers in this document ("Mean Global RMSD 1.208 Å", "100%
+> Excellent", "95% success rate") came from a correspondence pipeline that the
+> same-day [GAP_TOLERANT_ALGORITHM_RESULTS.md](GAP_TOLERANT_ALGORITHM_RESULTS.md)
+> retracted: its "Previous Results (Artificially Low)" section puts the mean at
+> ~1.21 Å and reports **5.41 Å** once gap handling is fixed. The
+> `tests/outputs/real_data_batch_analysis/` artifacts cited here are not present
+> in this tree. Flagged as finding F10 by the 2026-12-10 doctrine review (repo
+> tip 2288384). Kept unaltered for the historical record; none of the numbers
+> below have been re-verified against current code.
+
 ## Experimental vs AlphaFold3 Structure Comparison
 
 **Analysis Date**: August 20, 2025  

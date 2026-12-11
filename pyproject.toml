@@ -41,11 +41,12 @@ dependencies = [
 ]
 
 [project.urls]
-"Homepage" = "https://github.com/BioStructBenchmark/BioStructBenchmark"
-"Documentation" = "https://biostructbenchmark.readthedocs.io/"
-"Repository" = "https://github.com/BioStructBenchmark/BioStructBenchmark.git"
-"Bug Tracker" = "https://github.com/BioStructBenchmark/BioStructBenchmark/issues"
-"Changelog" = "https://github.com/BioStructBenchmark/BioStructBenchmark/blob/main/CHANGELOG.md"
+# Only URLs that actually exist. (Review finding F18: the previous entries
+# pointed at a placeholder org and at a readthedocs site / CHANGELOG.md that
+# do not exist; removed rather than replaced with invented addresses.)
+"Homepage" = "https://github.com/ripley2298/BioStructBenchmark"
+"Repository" = "https://github.com/ripley2298/BioStructBenchmark"
+"Bug Tracker" = "https://github.com/ripley2298/BioStructBenchmark/issues"
 
 # CLI entry points
 [project.scripts]
@@ -106,6 +107,11 @@ test = [
     "pytest-cov>=4.0.0",
     "pytest-xdist>=3.0.0",
     "hypothesis>=6.0.0",     # Property-based testing
+    # The suite imports biostructbenchmark.analysis at module level, which
+    # raises a helpful ImportError without scikit-learn (optional 'pca'
+    # extra). Declared here so `pip install .[test]` can actually run the
+    # suite — self-consistency fix, doctrine review F18.
+    "scikit-learn>=1.0.0",
 ]
 
 # Performance testing
@@ -214,20 +220,3 @@ exclude_lines = [
     "@(abc\\.)?abstractmethod",
 ]
 
-# Flake8 linting (in setup.cfg format for compatibility)
-[tool.flake8]
-max-line-length = 88
-extend-ignore = ["E203", "W503", "E501"]
-exclude = [
-    ".git",
-    "__pycache__",
-    "docs/source/conf.py",
-    "old",
-    "build",
-    "dist",
-    ".eggs",
-    "*.egg",
-]
-per-file-ignores = [
-    "__init__.py:F401",  # Allow unused imports in __init__.py
-]

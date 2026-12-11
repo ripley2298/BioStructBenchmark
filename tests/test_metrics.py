@@ -1,7 +1,5 @@
 import pytest
 import numpy as np
-from pathlib import Path
-from unittest.mock import Mock, MagicMock
 
 # Import the actual functions and classes from metrics.py
 from biostructbenchmark.core.metrics import (
@@ -20,38 +18,47 @@ class TestErrorComponents:
     """Test ErrorComponents dataclass and error decomposition"""
     
     def test_error_components_creation(self):
-        """Test creating ErrorComponents dataclass"""
+        """Test creating ErrorComponents dataclass.
+
+        The fabricated ``orientation_error`` field (rotation_angle * 0.1
+        exported as an Angstrom-like value) was removed per review finding F3;
+        rotation is reported as an angle, translation as a length.
+        """
         error = ErrorComponents(
             translation_error=2.5,
-            orientation_error=15.0,
             total_error=3.0,
             translation_vector=np.array([1.0, 2.0, 3.0]),
             rotation_angle=45.0
         )
-        
+
         assert error.translation_error == 2.5
-        assert error.orientation_error == 15.0
         assert error.total_error == 3.0
         assert error.rotation_angle == 45.0
         assert np.array_equal(error.translation_vector, np.array([1.0, 2.0, 3.0]))
+        # Pin: the fabricated field must not come back
+        assert not hasattr(error, 'orientation_error')
     
     def test_decompose_structural_error(self):
         """Test error decomposition into translation/orientation components"""
-        # Create mock AlignmentResult
+        # Create an AlignmentResult carrying the fitted transform
         alignment_result = AlignmentResult(
             overall_rmsd=5.0,
             residue_rmsds=[],
+            chain_rmsds=[],
             transformation_matrix=np.eye(4),
             rotation_matrix=np.eye(3),  # Identity = no rotation
             translation_vector=np.array([1.0, 2.0, 2.0]),  # Translation of magnitude 3
             aligned_atom_count=100,
-            reference_frame='full'
+            reference_frame='full',
+            aligned_predicted_structure=None,
+            reference_structure=None
         )
-        
+
         error_components = decompose_structural_error(alignment_result)
-        
+
         assert error_components.translation_error == 3.0  # sqrt(1^2 + 2^2 + 2^2)
         assert error_components.rotation_angle == 0.0  # No rotation
+        assert error_components.total_error == 5.0  # overall RMSD passes through
         assert isinstance(error_components.translation_vector, np.ndarray)
     
     def test_decompose_with_rotation(self):
@@ -67,15 +74,18 @@ class TestErrorComponents:
         alignment_result = AlignmentResult(
             overall_rmsd=5.0,
             residue_rmsds=[],
+            chain_rmsds=[],
             transformation_matrix=np.eye(4),
             rotation_matrix=rotation_matrix,
             translation_vector=np.array([0.0, 0.0, 0.0]),
             aligned_atom_count=100,
-            reference_frame='full'
+            reference_frame='full',
+            aligned_predicted_structure=None,
+            reference_structure=None
         )
-        
+
         error_components = decompose_structural_error(alignment_result)
-        
+
         assert error_components.translation_error == 0.0
         assert abs(error_components.rotation_angle - 90.0) < 1e-5  # 90 degrees
 
@@ -147,10 +157,16 @@ class TestOutlierIdentification:
 
 
 class TestMoleculeSpecific:
-    """Test molecule-specific RMSD calculations"""
-    
+    """Test molecule-specific RMSD calculations.
+
+    Per the fixed implementation (review findings F12/F14), these are
+    atom-weighted RMSDs — sqrt(sum(n_i * rmsd_i^2) / sum(n_i)), the same
+    estimator as the overall RMSD — and an absent molecule is reported as
+    None, never 0.0 (which would read as "perfectly predicted").
+    """
+
     def test_calculate_molecule_specific_rmsd(self):
-        """Test separate protein and DNA RMSD calculation"""
+        """Test separate protein and DNA RMSD calculation (atom-weighted)"""
         residue_rmsds = [
             # Protein residues
             ResidueRMSD("ALA_10", "ALA", "A", 10, 2.0, 5, "protein"),
@@ -160,35 +176,39 @@ class TestMoleculeSpecific:
             ResidueRMSD("DA_6", "DA", "B", 6, 5.0, 10, "dna"),
             ResidueRMSD("DT_7", "DT", "B", 7, 7.0, 10, "dna")
         ]
-        
+
         protein_rmsd, dna_rmsd = calculate_molecule_specific_rmsd(residue_rmsds)
-        
-        assert protein_rmsd == 3.0  # (2.0 + 4.0) / 2
-        assert dna_rmsd == 5.0  # (3.0 + 5.0 + 7.0) / 3
-    
+
+        # sqrt((5*2.0^2 + 5*4.0^2) / 10) = sqrt(10)
+        assert protein_rmsd == pytest.approx(10.0 ** 0.5)
+        # sqrt((10*3^2 + 10*5^2 + 10*7^2) / 30) = sqrt(83/3)
+        assert dna_rmsd == pytest.approx((83.0 / 3.0) ** 0.5)
+
     def test_protein_only(self):
-        """Test with only protein residues"""
+        """DNA absent -> None, not 0.0"""
         residue_rmsds = [
             ResidueRMSD("ALA_10", "ALA", "A", 10, 2.0, 5, "protein"),
             ResidueRMSD("GLY_11", "GLY", "A", 11, 3.0, 5, "protein")
         ]
-        
+
         protein_rmsd, dna_rmsd = calculate_molecule_specific_rmsd(residue_rmsds)
-        
-        assert protein_rmsd == 2.5
-        assert dna_rmsd == 0.0
-    
+
+        # sqrt((5*2.0^2 + 5*3.0^2) / 10) = sqrt(6.5)
+        assert protein_rmsd == pytest.approx(6.5 ** 0.5)
+        assert dna_rmsd is None
+
     def test_dna_only(self):
-        """Test with only DNA residues"""
+        """Protein absent -> None, not 0.0"""
         residue_rmsds = [
             ResidueRMSD("DG_5", "DG", "B", 5, 4.0, 10, "dna"),
             ResidueRMSD("DA_6", "DA", "B", 6, 6.0, 10, "dna")
         ]
-        
+
         protein_rmsd, dna_rmsd = calculate_molecule_specific_rmsd(residue_rmsds)
-        
-        assert protein_rmsd == 0.0
-        assert dna_rmsd == 5.0
+
+        # sqrt((10*4.0^2 + 10*6.0^2) / 20) = sqrt(26)
+        assert protein_rmsd is None
+        assert dna_rmsd == pytest.approx(26.0 ** 0.5)
 
 
 class TestComprehensiveMetrics:
@@ -203,34 +223,38 @@ class TestComprehensiveMetrics:
             ResidueRMSD("DG_5", "DG", "B", 5, 4.0, 10, "dna")
         ]
         
-        # Create mock alignment result
+        # Create an alignment result carrying the fitted transform
         alignment_result = AlignmentResult(
             overall_rmsd=3.0,
             residue_rmsds=residue_rmsds,
+            chain_rmsds=[],
             transformation_matrix=np.eye(4),
             rotation_matrix=np.eye(3),
             translation_vector=np.array([1.0, 1.0, 1.0]),
             aligned_atom_count=20,
-            reference_frame='full'
+            reference_frame='full',
+            aligned_predicted_structure=None,
+            reference_structure=None
         )
-        
+
         # Generate metrics
         metrics = generate_comprehensive_metrics(alignment_result)
-        
+
         # Verify metrics
         assert metrics.overall_rmsd == 3.0
-        assert metrics.protein_rmsd == 2.5  # (2.0 + 3.0) / 2
+        # Atom-weighted, not the plain mean: sqrt((5*2^2 + 5*3^2) / 10) = sqrt(6.5)
+        assert metrics.protein_rmsd == pytest.approx(6.5 ** 0.5)
+        # Single DNA base -> weighted RMSD equals its RMSD
         assert metrics.dna_rmsd == 4.0
         assert isinstance(metrics.error_components, ErrorComponents)
         assert isinstance(metrics.residue_error_stats, dict)
         assert len(metrics.worst_residues) > 0
         assert len(metrics.best_residues) > 0
-    
+
     def test_structure_metrics_dataclass(self):
         """Test StructureMetrics dataclass"""
         error_comp = ErrorComponents(
             translation_error=1.0,
-            orientation_error=2.0,
             total_error=3.0,
             translation_vector=np.zeros(3),
             rotation_angle=15.0

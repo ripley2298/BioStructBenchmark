@@ -5,11 +5,36 @@ Visualization methods for PCA analysis results
 
 import numpy as np
 import matplotlib.pyplot as plt
-import seaborn as sns
 from pathlib import Path
 from typing import List, Dict, Optional
 
-from biostructbenchmark.analysis.pca import PCAResult, StructureOutlier, ResidueOutlier
+# Optional extras are guarded so this module imports on a [test]-only install
+# (doctrine review 2026-12-10, F11 family: optional deps treated as required).
+# Seaborn-specific plots fail with an honest ImportError via _require_seaborn()
+# instead of an AttributeError at call time.
+try:
+    import seaborn as sns
+    SNS_AVAILABLE = True
+except ImportError:
+    sns = None
+    SNS_AVAILABLE = False
+
+try:
+    from biostructbenchmark.analysis.pca import PCAResult, StructureOutlier, ResidueOutlier
+except ImportError:
+    # Method annotations reference these names; keeping them bound to None
+    # lets the module import (and the non-PCA machinery load) without [pca].
+    PCAResult = StructureOutlier = ResidueOutlier = None
+
+
+def _require_seaborn(feature: str) -> None:
+    """Raise an honest ImportError when a seaborn-dependent plot is called
+    without the optional [visualization] extra installed."""
+    if not SNS_AVAILABLE:
+        raise ImportError(
+            f"{feature} requires seaborn; install the optional extra: "
+            "pip install 'biostructbenchmark[visualization]'"
+        )
 
 
 class PCAVisualizer:
@@ -24,7 +49,10 @@ class PCAVisualizer:
             palette: Seaborn color palette
         """
         plt.style.use(style)
-        sns.set_palette(palette)
+        if SNS_AVAILABLE:
+            sns.set_palette(palette)
+        # Palette is cosmetic; skipped when the [visualization] extra is
+        # absent. Plots that genuinely need seaborn call _require_seaborn().
         self.figure_size = (10, 8)
         self.dpi = 300
     
@@ -348,6 +376,7 @@ class PCAVisualizer:
         Returns:
             Path to saved plot
         """
+        _require_seaborn("Outlier heatmap")
         # Select top outliers
         top_outliers = sorted(outliers, key=lambda x: x.outlier_score, reverse=True)[:top_n]
         

@@ -29,7 +29,9 @@ def test_imports():
         print("✓ Analysis modules imported successfully")
         
         # Visualization modules
-        from biostructbenchmark.visualization import plots, structure, pca_plots
+        # (2026-12-11: `plots` was a phantom module that never existed;
+        # import the real ones instead.)
+        from biostructbenchmark.visualization import structure, pca_plots, curves_plots, residue_plots
         print("✓ Visualization modules imported successfully")
         
         # DSSR module (may not have executable)
