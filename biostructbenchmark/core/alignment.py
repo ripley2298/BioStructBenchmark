@@ -13,6 +13,12 @@ from dataclasses import dataclass
 
 # --- DATA STRUCTURES ---
 
+# Phosphate atoms by exact PDB atom name. OP1/OP2 are the alternative naming
+# convention for O1P/O2P. A substring match on 'P' would also capture unrelated
+# atoms whose names merely contain that letter (review finding: F17).
+PHOSPHATE_ATOM_NAMES = frozenset({'P', 'O1P', 'O2P', 'OP1', 'OP2'})
+
+
 @dataclass
 class ResidueRMSD:
     """Container for structural unit RMSD data (residues for protein, bases for DNA)"""
@@ -49,23 +55,32 @@ class ResidueRMSD:
     
     def min_phosphate_distance(self, protein_atoms: Optional[List['Bio.PDB.Atom.Atom']] = None) -> float:
         """
-        Returns min distance (Å) from protein residue to DNA phosphate atoms (P, O1P, O2P).
-        
+        Returns min distance (Å) from the given protein atoms to DNA phosphate atoms.
+
+        Phosphate atoms are matched by exact PDB atom name against
+        PHOSPHATE_ATOM_NAMES ({'P', 'O1P', 'O2P', 'OP1', 'OP2'}); a substring
+        match on 'P' would also capture unrelated atoms (e.g. any name merely
+        containing that letter).
+
         Args:
-            protein_atoms: List of protein atoms for distance calculation.
-                          If None, assumes this is a protein residue and uses self.dna_atoms for DNA
-        
+            protein_atoms: List of protein atoms for the distance calculation.
+                          Required — without them there is no source for the
+                          distance.
+
         Returns:
-            Minimum distance to phosphate atoms, or float('inf') if no DNA atoms available
+            Minimum distance to a phosphate atom, or float('inf') if either
+            side is unavailable. Note: callers must populate ``dna_atoms``
+            (and pass ``protein_atoms``) for this to return a real distance;
+            otherwise it returns inf by design rather than guessing.
         """
         if not self.dna_atoms:
             return float('inf')
-        
+
         # Determine source and target atoms based on molecule type
         if self.molecule_type == 'protein':
             # This is a protein residue, calculate distance to DNA phosphates
             source_atoms = protein_atoms if protein_atoms else []
-            target_atoms = [atom for atom in self.dna_atoms if any(p in atom.name for p in ['P', 'O1P', 'O2P'])]
+            target_atoms = [atom for atom in self.dna_atoms if atom.get_name() in PHOSPHATE_ATOM_NAMES]
         else:
             # This is a DNA nucleotide, no phosphate distance calculation needed
             return float('inf')
@@ -113,13 +128,32 @@ class AlignmentResult:
 
 # --- SEQUENCE ALIGNMENT ---
 
-def align_sequences(obs_residues: List, pred_residues: List) -> List[Tuple]:
+def align_sequences(obs_residues: List, pred_residues: List,
+                    return_tier: bool = False):
     """
     Gap-tolerant sequence alignment for experimental structures with missing residues.
     Uses sequence alignment to properly handle gaps and missing residues.
+
+    Two tiers, tried in order:
+      1. 'direct'   — exact residue-number matching (with resname check); used
+                      when it covers >= 80% of both residue lists.
+      2. 'sequence' — pairwise sequence alignment, for structures with gaps or
+                      numbering differences.
+
+    The tier matters downstream: 'sequence'-tier pairs may match residues of
+    different types across a gap, so consumers that need identity-gated pairing
+    (e.g. hydrogen-bond matching) must not treat the tiers as equivalent.
+
+    Args:
+        return_tier: if True, return ``(pairs, tier)`` where tier is
+                     'direct', 'sequence', or 'none' (empty input).
+
+    Returns:
+        List of (obs_residue, pred_residue) pairs, or (pairs, tier) if
+        return_tier is True.
     """
     if not obs_residues or not pred_residues:
-        return []
+        return ([], 'none') if return_tier else []
     
     # Create position-to-residue maps for efficient lookup
     obs_pos_map = {res.get_id()[1]: res for res in obs_residues}
@@ -159,14 +193,14 @@ def align_sequences(obs_residues: List, pred_residues: List) -> List[Tuple]:
     # If direct matching worked well, use it
     if len(direct_matches) >= min(len(obs_residues), len(pred_residues)) * 0.8:
         print(f"Using direct position matching: {len(direct_matches)} pairs")
-        return direct_matches
-    
+        return (direct_matches, 'direct') if return_tier else direct_matches
+
     # Strategy 2: Use sequence alignment to handle gaps properly
     print("Using sequence alignment to handle gaps...")
     aligned_pairs = align_sequences_with_gaps(obs_residues, pred_residues)
-    
+
     print(f"Sequence alignment resulted in: {len(aligned_pairs)} aligned pairs")
-    return aligned_pairs
+    return (aligned_pairs, 'sequence') if return_tier else aligned_pairs
 
 
 def get_single_letter_code(resname: str) -> str:
@@ -207,157 +241,107 @@ def align_sequences_with_gaps(obs_residues: List, pred_residues: List) -> List[T
     aligner.open_gap_score = -2
     aligner.extend_gap_score = -0.5
     
-    # Perform alignment
-    alignments = aligner.align(obs_seq_str, pred_seq_str)
-    if not alignments:
+    # Perform alignment. Bio.Align raises ValueError on empty sequences;
+    # callers must filter empty residue lists before calling this.
+    #
+    # align() yields optimal alignments; keep the highest score and break ties
+    # by first encounter. Taking alignments[0] blindly was fine only as long as
+    # the generator happened to be score-ordered; scanning makes the choice
+    # explicit and version-robust. Among co-optimal alignments the first
+    # encountered wins, which is deterministic for a given aligner
+    # configuration and input.
+    best_alignment = None
+    for alignment in aligner.align(obs_seq_str, pred_seq_str):
+        if best_alignment is None or alignment.score > best_alignment.score:
+            best_alignment = alignment
+
+    if best_alignment is None:
         print("No alignment found, falling back to direct position matching")
         return []
-    
-    best_alignment = alignments[0]  # Get best alignment
-    
+
     print(f"Alignment score: {best_alignment.score}")
-    
-    # Map alignment back to residue pairs
+
+    # Map alignment back to residue pairs. PairwiseAligner.aligned blocks are
+    # always equal-length on both sides by construction; a mismatch would be a
+    # bug, so fail loudly instead of silently dropping the excess residues.
     aligned_pairs = []
-    obs_idx = 0
-    pred_idx = 0
-    
-    # Get alignment coordinates to map back to residues
     for obs_block, pred_block in zip(best_alignment.aligned[0], best_alignment.aligned[1]):
         obs_start, obs_end = obs_block
         pred_start, pred_end = pred_block
-        
-        # Align residues in this block
-        block_length = min(obs_end - obs_start, pred_end - pred_start)
-        
-        for i in range(block_length):
-            if obs_start + i < len(obs_residues) and pred_start + i < len(pred_residues):
-                obs_res = obs_residues[obs_start + i]
-                pred_res = pred_residues[pred_start + i]
-                aligned_pairs.append((obs_res, pred_res))
-    
+
+        if (obs_end - obs_start) != (pred_end - pred_start):
+            raise ValueError(
+                f"Alignment block length mismatch: obs[{obs_start}:{obs_end}] "
+                f"vs pred[{pred_start}:{pred_end}]"
+            )
+
+        for i in range(obs_end - obs_start):
+            aligned_pairs.append((obs_residues[obs_start + i],
+                                  pred_residues[pred_start + i]))
+
     return aligned_pairs
 
 
-def find_alignment_segments(obs_seq: List[str], pred_seq: List[str], 
-                          obs_residues: List, pred_residues: List) -> List[Dict]:
-    """
-    Find multiple alignment segments to handle gaps in experimental structures.
-    Returns segments with their aligned pairs.
-    """
-    segments = []
-    min_segment_length = 5  # Minimum consecutive matches to form a segment
-    
-    # Track which positions have been used to avoid double-counting
-    used_obs = set()
-    used_pred = set()
-    
-    # Find all possible alignment segments
-    for obs_start in range(len(obs_seq)):
-        if obs_start in used_obs:
-            continue
-            
-        for pred_start in range(len(pred_seq)):
-            if pred_start in used_pred:
-                continue
-                
-            # Try to extend alignment from this starting point
-            segment_pairs = []
-            obs_pos, pred_pos = obs_start, pred_start
-            consecutive_matches = 0
-            
-            while (obs_pos < len(obs_seq) and pred_pos < len(pred_seq) and 
-                   obs_pos not in used_obs and pred_pos not in used_pred):
-                
-                if obs_seq[obs_pos] == pred_seq[pred_pos]:
-                    # Match found
-                    segment_pairs.append((obs_residues[obs_pos], pred_residues[pred_pos]))
-                    consecutive_matches += 1
-                    obs_pos += 1
-                    pred_pos += 1
-                else:
-                    # Mismatch - try to handle gaps
-                    if consecutive_matches >= min_segment_length:
-                        # Save current segment if it's long enough
-                        break
-                    else:
-                        # Try skipping gaps in either sequence
-                        gap_handled = False
-                        
-                        # Try skipping in observed sequence (experimental gap)
-                        if (obs_pos + 1 < len(obs_seq) and 
-                            obs_seq[obs_pos + 1] == pred_seq[pred_pos]):
-                            obs_pos += 1  # Skip gap in observed
-                            gap_handled = True
-                        
-                        # Try skipping in predicted sequence  
-                        elif (pred_pos + 1 < len(pred_seq) and 
-                              obs_seq[obs_pos] == pred_seq[pred_pos + 1]):
-                            pred_pos += 1  # Skip gap in predicted
-                            gap_handled = True
-                        
-                        # Try skipping in both (rare but possible)
-                        elif (obs_pos + 1 < len(obs_seq) and pred_pos + 1 < len(pred_seq) and
-                              obs_seq[obs_pos + 1] == pred_seq[pred_pos + 1]):
-                            obs_pos += 1
-                            pred_pos += 1
-                            gap_handled = True
-                        
-                        if not gap_handled:
-                            # Can't handle this gap, break segment
-                            break
-            
-            # Add segment if it's substantial
-            if len(segment_pairs) >= min_segment_length:
-                # Mark positions as used
-                for i, (obs_res, pred_res) in enumerate(segment_pairs):
-                    used_obs.add(obs_start + i)
-                    used_pred.add(pred_start + i)
-                
-                segments.append({
-                    'obs_start': obs_start,
-                    'pred_start': pred_start,
-                    'length': len(segment_pairs),
-                    'pairs': segment_pairs
-                })
-                
-                print(f"Found alignment segment: obs[{obs_start}:{obs_start + len(segment_pairs)}] → "
-                      f"pred[{pred_start}:{pred_start + len(segment_pairs)}] ({len(segment_pairs)} residues)")
-    
-    # Sort segments by length (longest first) to prioritize quality alignments
-    segments.sort(key=lambda x: x['length'], reverse=True)
-    
-    return segments
+def create_correspondence_map(observed: BioStructure, predicted: BioStructure,
+                            mol_type: str, return_tiers: bool = False):
+    """Create sequence-based correspondence map for protein or DNA.
 
+    Keys and values are ``(chain_id, residue_id)`` where ``residue_id`` is the
+    full Bio.PDB residue identifier ``(heteroflag, resseq, icode)`` — insertion
+    codes are preserved, so residues like 100 and 100A stay distinct.
 
-def create_correspondence_map(observed: BioStructure, predicted: BioStructure, 
-                            mol_type: str) -> Dict:
-    """Create sequence-based correspondence map for protein or DNA"""
+    Args:
+        return_tiers: if True, also return a dict mapping chain_id to the
+                      matching tier used for that chain ('direct' or
+                      'sequence'). Consumers that must not mix tiers (e.g.
+                      hydrogen-bond matching) should check it.
+
+    Note:
+        Chains are matched by chain ID only. A chain present in the observed
+        structure but absent from the predicted one contributes no
+        correspondences and now warns, rather than being skipped silently.
+    """
     correspondence = {}
-    
+    tiers = {}
+
     # Define residue types
     if mol_type == 'protein':
         valid_types = {'ALA','ARG','ASN','ASP','CYS','GLN','GLU','GLY','HIS','ILE',
                       'LEU','LYS','MET','PHE','PRO','SER','THR','TRP','TYR','VAL'}
     else:  # DNA
         valid_types = {'DA','DT','DG','DC'}
-    
+
+    pred_chain_ids = [c.get_id() for c in predicted[0]]
+
     # Extract residues by chain
     for chain in observed[0]:
         chain_id = chain.get_id()
         obs_residues = [r for r in chain if r.get_resname().strip() in valid_types]
-        
-        if chain_id in [c.get_id() for c in predicted[0]] and obs_residues:
-            pred_chain = predicted[0][chain_id]
-            pred_residues = [r for r in pred_chain if r.get_resname().strip() in valid_types]
-            
-            if pred_residues:
-                aligned_pairs = align_sequences(obs_residues, pred_residues)
-                for obs_res, pred_res in aligned_pairs:
-                    obs_key = (chain_id, obs_res.get_id()[1])
-                    pred_key = (chain_id, pred_res.get_id()[1])
-                    correspondence[obs_key] = pred_key
-    
+
+        if not obs_residues:
+            continue
+
+        if chain_id not in pred_chain_ids:
+            print(f"Warning: chain {chain_id} ({mol_type}) has no counterpart in "
+                  f"the predicted structure; no correspondences for this chain")
+            continue
+
+        pred_chain = predicted[0][chain_id]
+        pred_residues = [r for r in pred_chain if r.get_resname().strip() in valid_types]
+
+        if not pred_residues:
+            continue
+
+        aligned_pairs, tier = align_sequences(obs_residues, pred_residues,
+                                              return_tier=True)
+        tiers[chain_id] = tier
+        for obs_res, pred_res in aligned_pairs:
+            obs_key = (chain_id, obs_res.get_id())
+            pred_key = (chain_id, pred_res.get_id())
+            correspondence[obs_key] = pred_key
+
+    if return_tiers:
+        return correspondence, tiers
     return correspondence
 
 
@@ -408,7 +392,17 @@ def get_matched_backbone_atoms(obs_structure: BioStructure, pred_structure: BioS
 
 
 def align_structures_three_frames(observed: BioStructure, predicted: BioStructure) -> Dict:
-    """Perform alignment in three reference frames: global, DNA-centric, protein-centric"""
+    """Perform alignment in three reference frames: global, DNA-centric, protein-centric.
+
+    Design note (2026-12-10, recorded per Cat's direction): the multi-frame
+    mode will be curtailed. For protein-ligand complexes (here protein-DNA),
+    the question of interest is how far the ligand is from reality, so the
+    rational default is align-to-protein: hold the protein stationary and
+    measure the DNA/ligand deviation against it. The other reference frames
+    (global, DNA-centric) may remain available, but as explicitly user-called
+    options rather than defaults. This note records the direction only — the
+    three-frame behavior and defaults are unchanged as of 2026-12-10.
+    """
     import copy
     
     results = {}
@@ -446,33 +440,52 @@ def align_structures_three_frames(observed: BioStructure, predicted: BioStructur
             superimposer = Superimposer()
             superimposer.set_atoms(obs_atoms, pred_atoms)
             superimposer.apply(pred_copy.get_atoms())
-            
+
             backbone_rmsd = superimposer.rms
             print(f"Backbone RMSD: {backbone_rmsd:.4f} Å ({len(obs_atoms)} atoms)")
-            
+
+            # Keep the fitted transform as a first-class result. rotran maps
+            # the (copied) predicted structure onto the observed one; storing
+            # identity/zero placeholders here (as this code once did) made the
+            # error decomposition in metrics.py consume fabricated values.
+            rot, tran = superimposer.rotran
+            transformation_matrix = np.eye(4)
+            transformation_matrix[:3, :3] = rot
+            transformation_matrix[:3, 3] = tran
+
             # Calculate per-residue and per-chain RMSDs
-            residue_rmsds = calculate_per_residue_rmsds(observed, pred_copy, 
+            residue_rmsds = calculate_per_residue_rmsds(observed, pred_copy,
                                                       protein_corr, dna_corr)
             chain_rmsds = calculate_per_chain_rmsds_from_residues(residue_rmsds)
-            
+
             # Calculate overall RMSD using weighted average from residue RMSDs (correspondence-based)
             total_sq_diff = 0.0
             total_atoms = 0
             for rmsd in residue_rmsds:
                 total_sq_diff += rmsd.atom_count * (rmsd.rmsd ** 2)
                 total_atoms += rmsd.atom_count
-            overall_rmsd = np.sqrt(total_sq_diff / total_atoms) if total_atoms > 0 else 0.0
-            
+
+            if total_atoms == 0:
+                # Backbone atoms matched but no per-residue RMSD could be
+                # computed for this frame. Refuse the frame rather than report
+                # a fabricated 0.0 over an empty population.
+                print(f"No per-residue RMSDs computable for {ref_frame} "
+                      f"alignment despite {len(obs_atoms)} matched atoms; "
+                      f"skipping frame")
+                continue
+
+            overall_rmsd = np.sqrt(total_sq_diff / total_atoms)
+
             print(f"Overall RMSD: {overall_rmsd:.4f} Å")
-            
+
             # Store result
             results[ref_frame] = AlignmentResult(
                 overall_rmsd=overall_rmsd,
                 residue_rmsds=residue_rmsds,
                 chain_rmsds=chain_rmsds,
-                transformation_matrix=np.eye(4),
-                rotation_matrix=np.eye(3), 
-                translation_vector=np.zeros(3),
+                transformation_matrix=transformation_matrix,
+                rotation_matrix=rot,
+                translation_vector=tran,
                 aligned_atom_count=len(obs_atoms),
                 reference_frame=f"{ref_frame}_alignment",
                 aligned_predicted_structure=pred_copy,
@@ -526,11 +539,17 @@ def calculate_residue_rmsd(obs_res, pred_res) -> Optional[ResidueRMSD]:
         backbone_rmsd = np.sqrt(np.mean(np.sum(bb_diff**2, axis=1)))
         backbone_atom_count = len(backbone_common)
     
+    # Preserve insertion codes: the full residue id is (heteroflag, resseq,
+    # icode); dropping the icode would collide residues like 100 and 100A.
+    het, resseq, icode = obs_res.get_id()
+    icode = (icode or ' ').strip()
+    residue_label = f"{chain_id}:{resseq}{icode}"
+
     return ResidueRMSD(
-        residue_id=f"{chain_id}:{obs_res.get_id()[1]}",
+        residue_id=residue_label,
         residue_type=obs_res.get_resname(),
         chain_id=chain_id,
-        position=obs_res.get_id()[1],
+        position=resseq,
         rmsd=all_atom_rmsd,  # Primary: all-atom RMSD
         atom_count=len(common_names),
         molecule_type='dna' if is_dna else 'protein',
@@ -771,14 +790,36 @@ def export_comprehensive_alignment_report(result: AlignmentResult, output_dir, p
 
 # --- API COMPATIBILITY FUNCTIONS ---
 
-def compare_structures(observed: BioStructure, predicted: BioStructure, 
+def compare_structures(observed: BioStructure, predicted: BioStructure,
                       method: str = 'structural') -> AlignmentResult:
-    """Main API function for structure comparison"""
-    if method == 'structural':
-        return align_structures_with_structural_superimposition(observed, predicted, 'global')
-    else:
-        # Fallback to global alignment
-        return align_structures_with_structural_superimposition(observed, predicted, 'global')
+    """Main API function for structure comparison.
+
+    Args:
+        observed: experimental structure as a Bio.PDB.Structure (load file
+                  paths first with biostructbenchmark.core.io.get_structure).
+        predicted: predicted structure as a Bio.PDB.Structure.
+        method: alignment method. Only 'structural' is implemented.
+
+    Raises:
+        TypeError: if given file paths (or anything else that is not a
+            Bio.PDB.Structure) instead of loaded structures.
+        ValueError: for an unknown ``method`` — previously any unknown method
+            was silently accepted and fell back to 'structural'.
+    """
+    for name, obj in (('observed', observed), ('predicted', predicted)):
+        if not hasattr(obj, 'get_models'):
+            raise TypeError(
+                f"compare_structures: {name} must be a Bio.PDB.Structure, got "
+                f"{type(obj).__name__}; load the file with "
+                f"biostructbenchmark.core.io.get_structure() first"
+            )
+
+    if method != 'structural':
+        raise ValueError(
+            f"Unknown alignment method: {method!r} (only 'structural' is implemented)"
+        )
+
+    return align_structures_with_structural_superimposition(observed, predicted, 'global')
 
 
 def export_residue_rmsd_csv(residue_rmsds: List[ResidueRMSD], output_path: str, reference_frame: str = ""):

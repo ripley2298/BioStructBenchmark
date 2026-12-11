@@ -30,18 +30,28 @@ class TestModuleImports:
         """Test main entry point import"""
         import biostructbenchmark.__main__
     
-    @pytest.mark.xfail(reason="Analysis modules may have missing dependencies")
     def test_analysis_imports(self):
-        """Test analysis module imports"""
+        """Test analysis module imports.
+
+        The xfail marker is removed: with the optional-dependency guards
+        (sklearn/seaborn/networkx imported lazily or with honest errors),
+        these modules import cleanly on a core-only install — the non-strict
+        xfail had turned into an XPASS (review finding F11).
+        """
         import biostructbenchmark.analysis.bfactor
         import biostructbenchmark.analysis.consensus
         import biostructbenchmark.analysis.mutations
         import biostructbenchmark.analysis.secondary
-    
-    @pytest.mark.xfail(reason="Visualization modules may have missing dependencies")
+
     def test_visualization_imports(self):
-        """Test visualization module imports"""
-        import biostructbenchmark.visualization.plots
+        """Test visualization module imports.
+
+        ``visualization.plots`` was a phantom module that never existed;
+        replaced with the real modules (pca_plots, curves_plots), which are
+        importable without the optional seaborn/networkx extras.
+        """
+        import biostructbenchmark.visualization.pca_plots
+        import biostructbenchmark.visualization.curves_plots
         import biostructbenchmark.visualization.residue_plots
         import biostructbenchmark.visualization.structure
 

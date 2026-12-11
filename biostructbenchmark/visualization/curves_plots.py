@@ -4,21 +4,58 @@ Compact visualization functions for CURVES+ analysis results
 """
 
 import matplotlib.pyplot as plt
-import seaborn as sns
 import pandas as pd
 import numpy as np
-import networkx as nx
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Union
 from matplotlib.colors import LinearSegmentedColormap
 
+# Optional extras are guarded so this module imports on a [test]-only install
+# (doctrine review 2026-12-10, F11 family: optional deps treated as required).
+# Seaborn/networkx-specific plots fail with an honest ImportError via the
+# _require_* helpers instead of an AttributeError at call time.
+try:
+    import seaborn as sns
+    SNS_AVAILABLE = True
+except ImportError:
+    sns = None
+    SNS_AVAILABLE = False
+
+try:
+    import networkx as nx
+    NX_AVAILABLE = True
+except ImportError:
+    nx = None
+    NX_AVAILABLE = False
+
 from biostructbenchmark.analysis.curves import CurvesParameters, HydrogenBond
+
+
+def _require_seaborn(feature: str) -> None:
+    """Raise an honest ImportError when a seaborn-dependent plot is called
+    without the optional [visualization] extra installed."""
+    if not SNS_AVAILABLE:
+        raise ImportError(
+            f"{feature} requires seaborn; install the optional extra: "
+            "pip install 'biostructbenchmark[visualization]'"
+        )
+
+
+def _require_networkx(feature: str) -> None:
+    """Raise an honest ImportError when a networkx-dependent plot is called
+    without the optional [dna-analysis]/[curves] extra installed."""
+    if not NX_AVAILABLE:
+        raise ImportError(
+            f"{feature} requires networkx; install the optional extra: "
+            "pip install 'biostructbenchmark[dna-analysis]'"
+        )
 
 
 class CurvesVisualizer:
     """Compact visualization tools for CURVES+ analysis results"""
     
-    def __init__(self, style: str = 'seaborn-v0_8', figsize: Tuple[int, int] = (12, 8)):
+    def __init__(self, style: str = 'seaborn-v0_8' if SNS_AVAILABLE else 'default',
+                 figsize: Tuple[int, int] = (12, 8)):
         plt.style.use(style)
         self.figsize = figsize
         self.base_colors = {'A': '#FF6B6B', 'T': '#4ECDC4', 'G': '#45B7D1', 'C': '#FFA07A',
@@ -78,6 +115,7 @@ class CurvesVisualizer:
     def plot_parameter_heatmap(self, comparison_df: pd.DataFrame, 
                              output_path: Optional[Path] = None) -> plt.Figure:
         """Create heatmap of all parameter differences"""
+        _require_seaborn("Parameter-difference heatmap")
         diff_cols = [col for col in comparison_df.columns if col.endswith('_diff')]
         if not diff_cols:
             raise ValueError("No difference columns found in data")
@@ -168,6 +206,7 @@ class CurvesVisualizer:
             return fig
         
         # Build network
+        _require_networkx("Hydrogen-bond network plot")
         G = nx.Graph()
         residues = set()
         for hb in hbonds:

@@ -1,5 +1,16 @@
 # BioStructBenchmark Manual Verification Guide
 
+> **⚠️ SUPERSEDED — 2026-12-11. Do not treat the results below as current.**
+> The "✅ ALL TESTS PASSED (6/6)" summary is from a 2025-08-20 run of the same
+> pipeline retracted by
+> [GAP_TOLERANT_ALGORITHM_RESULTS.md](GAP_TOLERANT_ALGORITHM_RESULTS.md) the same
+> day (~1.21 Å mean "artificially low" → **5.41 Å** measured), and the
+> `tests/outputs/` artifacts it verified are not present in this tree. Several
+> steps also reference module names that do not exist in the package (e.g.
+> `visualization.plots`). Flagged as finding F10 by the 2026-12-10 doctrine
+> review (repo tip 2288384). Kept unaltered for the historical record; to
+> verify the current build, run `pytest tests/` and the CLI on this checkout.
+
 ## Overview
 This guide provides comprehensive verification steps for BioStructBenchmark outputs to ensure all components are working correctly.
 

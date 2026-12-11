@@ -3,17 +3,47 @@ biostructbenchmark/analysis/hbond.py
 Hydrogen bond analysis for protein-DNA interactions
 """
 
+import re
 import numpy as np
 import pandas as pd
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Set
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from collections import defaultdict
 import itertools
 
 from Bio.PDB import Structure, Selection, NeighborSearch
 from Bio.PDB.vectors import Vector
 from biostructbenchmark.core.io import get_structure
+
+
+def _parse_residue_identifier(res_id: str) -> Optional[Tuple[str, Tuple[str, int, str]]]:
+    """Parse a 'chain:resname:position[icode]' residue identifier into the
+    key form used by alignment.create_correspondence_map.
+
+    Returns ``(chain_id, (heteroflag, resseq, icode))`` with heteroflag set
+    to ' ' — bond identifiers do not carry the hetero flag, so lookups are
+    made against standard residues. Returns None if the identifier cannot be
+    parsed.
+
+    An earlier version of the correspondence comparison checked string
+    identifiers like 'A:ARG:4' directly against the tuple-keyed
+    correspondence map, so the strict tier never hit; this parser is what
+    makes the two key forms meet (review finding: F6).
+    """
+    parts = res_id.split(':')
+    if len(parts) != 3:
+        return None
+    chain_id, _res_name, position = parts
+    match = re.match(r'^(\d+)(.*)$', position)
+    if not match:
+        return None
+    resseq = int(match.group(1))
+    # Bio.PDB uses ' ' (not '') as the blank-insertion-code placeholder in
+    # residue id tuples; returning '' here would make every strict-tier
+    # lookup miss and silently resurrect the F6 dead-tier bug.
+    icode = match.group(2).strip() or ' '
+    return (chain_id, (' ', resseq, icode))
 
 
 @dataclass
@@ -73,6 +103,11 @@ class HBondComparison:
     experimental_only: List[HydrogenBond]
     predicted_only: List[HydrogenBond]
     bond_distance_differences: Dict[str, float]  # bond_id -> distance difference
+    match_tiers: Dict[str, str] = field(default_factory=dict)
+    """bond_id -> how the match was made ('exact', 'same_residues',
+    'correspondence', 'type_and_atom'). An unlabeled tier switch silently
+    changes what 'common' means (review finding: F12); every non-exact match
+    is labeled here and exported with the details CSV."""
 
 
 @dataclass
@@ -104,22 +139,36 @@ class HBondAnalyzer:
         self.distance_cutoff = distance_cutoff
         self.angle_cutoff = angle_cutoff
         
-        # Define hydrogen bond donors and acceptors
+        # Define hydrogen bond donors and acceptors.
+        #
+        # Keys are real PDB atom names; values are the standard PDB hydrogen
+        # names for those atoms (first present in the structure wins). The
+        # earlier table listed phantom atom names ('NH3', 'NH', 'SH' — no such
+        # PDB atoms), a hydrogen name that never occurs ('H' on hydroxyls),
+        # and a duplicate 'NH2' key that silently overwrote the first entry;
+        # the real Ser/Thr/Asn/Gln/Trp donors were missing, so those donors
+        # could never fire.
         self.protein_donors = {
-            # Backbone
-            'N': ['H'],  # Amide nitrogen
-            # Side chains
-            'OH': ['H'],  # Serine, Threonine, Tyrosine
-            'SH': ['H'],  # Cysteine
-            'NH': ['H'],  # Asparagine, Glutamine amide
-            'NH2': ['H1', 'H2'],  # Asparagine, Glutamine amide
-            'NH3': ['H1', 'H2', 'H3'],  # Lysine
-            'NE': ['HE'],  # Arginine
-            'NH1': ['HH11', 'HH12'],  # Arginine
-            'NH2': ['HH21', 'HH22'],  # Arginine
-            'NE2': ['HE2'],  # Histidine
-            'ND1': ['HD1'],  # Histidine
-            'NZ': ['HZ1', 'HZ2', 'HZ3']  # Lysine
+            # Backbone amide
+            'N': ['H'],
+            # Side-chain hydroxyls / thiol (real atom names)
+            'OG': ['HG'],       # Serine
+            'OG1': ['HG1'],     # Threonine
+            'OH': ['HH'],       # Tyrosine
+            'SG': ['HG'],       # Cysteine
+            # Amide side chains
+            'ND2': ['HD21', 'HD22'],          # Asparagine
+            'NE2': ['HE21', 'HE22', 'HE2'],   # Glutamine; HE2 for protonated His
+            # Arginine guanidinium
+            'NE': ['HE'],
+            'NH1': ['HH11', 'HH12'],
+            'NH2': ['HH21', 'HH22'],
+            # Lysine amine
+            'NZ': ['HZ1', 'HZ2', 'HZ3'],
+            # Histidine
+            'ND1': ['HD1'],
+            # Tryptophan indole
+            'NE1': ['HE1'],
         }
         
         self.protein_acceptors = {
@@ -155,8 +204,15 @@ class HBondAnalyzer:
         }
     
     def _classify_molecule_type(self, residue) -> str:
-        """Classify residue as protein or DNA"""
-        dna_residues = {'DA', 'DT', 'DG', 'DC', 'A', 'T', 'G', 'C'}
+        """Classify residue as 'protein' or 'dna'.
+
+        'dna' means "nucleic acid" in this binary classification: RNA
+        uracil ('U', one-letter code) is a nucleotide like DA/DT/DG/DC.
+        Previously 'U' fell through to the protein default, which put RNA
+        residues into the protein donor/acceptor search (review finding
+        F15 family).
+        """
+        dna_residues = {'DA', 'DT', 'DG', 'DC', 'A', 'T', 'G', 'C', 'U'}
         protein_residues = {
             'ALA', 'ARG', 'ASN', 'ASP', 'CYS', 'GLN', 'GLU', 'GLY', 'HIS', 'ILE',
             'LEU', 'LYS', 'MET', 'PHE', 'PRO', 'SER', 'THR', 'TRP', 'TYR', 'VAL'
@@ -177,55 +233,75 @@ class HBondAnalyzer:
                 return 'protein'
     
     def _get_residue_identifier(self, residue) -> str:
-        """Get residue identifier in format chain:residue_name:position"""
+        """Get residue identifier in format chain:residue_name:position.
+
+        Insertion codes are preserved (e.g. 'A:ARG:100A') so that residues
+        like 100 and 100A do not collide.
+        """
         chain_id = residue.get_parent().id
         res_name = residue.get_resname().strip()
-        res_num = residue.id[1]
-        return f"{chain_id}:{res_name}:{res_num}"
-    
+        _, res_num, icode = residue.id
+        icode = (icode or ' ').strip()
+        return f"{chain_id}:{res_name}:{res_num}{icode}"
+
     def _get_atom_identifier(self, atom) -> str:
-        """Get atom identifier in format chain:residue:position:atom"""
+        """Get atom identifier in format chain:residue:position:atom
+
+        Insertion codes are preserved in the position component.
+        """
         residue = atom.get_parent()
         chain_id = residue.get_parent().id
         res_name = residue.get_resname().strip()
-        res_num = residue.id[1]
+        _, res_num, icode = residue.id
+        icode = (icode or ' ').strip()
         atom_name = atom.get_name()
-        return f"{chain_id}:{res_name}:{res_num}:{atom_name}"
+        return f"{chain_id}:{res_name}:{res_num}{icode}:{atom_name}"
     
-    def _is_hydrogen_bond_geometry(self, donor_atom, acceptor_atom, 
+    def _is_hydrogen_bond_geometry(self, donor_atom, acceptor_atom,
                                    hydrogen_atom=None) -> Tuple[bool, float, Optional[float]]:
         """
-        Check if atoms satisfy hydrogen bond geometric criteria
-        
+        Check if atoms satisfy hydrogen bond geometric criteria.
+
+        The D-H···A angle is measured at the hydrogen vertex H, between the
+        H→D and H→A vectors (a linear bond is 180°). An earlier version used
+        the D→H ray instead, which computes 180° minus the true angle: every
+        physical bond (true angle ≥ 120°) computed as ≤ 60° and was rejected,
+        while physically impossible bends passed.
+
+        When no hydrogen is present (common for experimental structures) the
+        bond is accepted on distance alone and ``angle`` is None; that is
+        reported as-is, never as a fabricated angle.
+
         Returns:
-            (is_hbond, distance, angle)
+            (is_hbond, distance, angle_or_None)
         """
         # Calculate distance
         distance = donor_atom - acceptor_atom
-        
+
         if distance > self.distance_cutoff:
             return False, distance, None
-        
-        # If hydrogen is available, calculate D-H-A angle
+
+        # If hydrogen is available, calculate the D-H-A angle at the H vertex
         angle = None
         if hydrogen_atom is not None:
             try:
-                # Vectors for angle calculation
-                dh_vector = hydrogen_atom.get_vector() - donor_atom.get_vector()
+                # Vectors from the hydrogen vertex: H→D and H→A
+                hd_vector = donor_atom.get_vector() - hydrogen_atom.get_vector()
                 ha_vector = acceptor_atom.get_vector() - hydrogen_atom.get_vector()
-                
+
                 # Calculate angle in degrees
-                cos_angle = (dh_vector * ha_vector) / (dh_vector.norm() * ha_vector.norm())
+                cos_angle = (hd_vector * ha_vector) / (hd_vector.norm() * ha_vector.norm())
                 cos_angle = max(-1.0, min(1.0, cos_angle))  # Clamp to [-1, 1]
                 angle = np.degrees(np.arccos(cos_angle))
-                
+
                 if angle < self.angle_cutoff:
                     return False, distance, angle
-                    
+
             except (ValueError, ZeroDivisionError):
-                # If angle calculation fails, rely only on distance
+                # Degenerate geometry (e.g. coincident atoms): fall back to
+                # distance-only acceptance with angle reported as None.
                 pass
-        
+
         return True, distance, angle
     
     def find_hydrogen_bonds(self, structure) -> List[HydrogenBond]:
@@ -341,166 +417,207 @@ class HBondAnalyzer:
                               tolerance: float = 0.5) -> HBondComparison:
         """
         Compare hydrogen bond networks between experimental and predicted structures
-        
+
+        Matching tiers (recorded in ``match_tiers``):
+          - 'exact': identical bond_id (same chain:residue:atom endpoints).
+          - 'same_residues': same donor and acceptor residues but different
+            atoms; counted only when the distance difference is within
+            ``tolerance`` (Å). An earlier version accepted the ``tolerance``
+            parameter but never used it, so such matches were counted
+            regardless of distance (review finding: F6).
+
         Args:
             experimental_hbonds: List of hydrogen bonds from experimental structure
             predicted_hbonds: List of hydrogen bonds from predicted structure
-            tolerance: Distance tolerance for matching bonds (Angstroms)
-            
+            tolerance: Distance tolerance for 'same_residues' matching (Angstroms)
+
         Returns:
             HBondComparison object
         """
         # Create sets for quick lookup
         exp_bond_map = {hb.bond_id: hb for hb in experimental_hbonds}
         pred_bond_map = {hb.bond_id: hb for hb in predicted_hbonds}
-        
+
         # Find exact matches first
         common_bonds = []
         experimental_only = []
         predicted_only = []
         distance_differences = {}
-        
+        match_tiers = {}
+
         # Check for exact bond ID matches
         for bond_id, exp_hb in exp_bond_map.items():
             if bond_id in pred_bond_map:
                 pred_hb = pred_bond_map[bond_id]
                 common_bonds.append((exp_hb, pred_hb))
                 distance_differences[bond_id] = pred_hb.distance - exp_hb.distance
+                match_tiers[bond_id] = 'exact'
             else:
-                # Try to find similar bonds (same residues, different atoms)
+                # Try to find similar bonds (same residues, different atoms),
+                # gated on the distance tolerance
                 matched = False
-                for pred_bond_id, pred_hb in pred_bond_map.items():
-                    if (exp_hb.donor_residue == pred_hb.donor_residue and 
-                        exp_hb.acceptor_residue == pred_hb.acceptor_residue):
-                        # Similar bond found (same residues)
+                for pred_bond_id in list(pred_bond_map.keys()):
+                    pred_hb = pred_bond_map[pred_bond_id]
+                    if (exp_hb.donor_residue == pred_hb.donor_residue and
+                        exp_hb.acceptor_residue == pred_hb.acceptor_residue and
+                        abs(pred_hb.distance - exp_hb.distance) <= tolerance):
+                        # Similar bond found (same residues, distance within tolerance)
                         common_bonds.append((exp_hb, pred_hb))
                         distance_differences[f"{bond_id}~{pred_bond_id}"] = \
                             pred_hb.distance - exp_hb.distance
+                        match_tiers[f"{bond_id}~{pred_bond_id}"] = 'same_residues'
                         matched = True
                         # Remove from predicted map to avoid double matching
                         del pred_bond_map[pred_bond_id]
                         break
-                
+
                 if not matched:
                     experimental_only.append(exp_hb)
-        
+
         # Remaining predicted bonds are predicted-only
         for bond_id, pred_hb in pred_bond_map.items():
-            if not any(bond_id in pair[1].bond_id or 
+            if not any(bond_id in pair[1].bond_id or
                       f"{pair[0].bond_id}~{bond_id}" in distance_differences
                       for pair in common_bonds):
                 predicted_only.append(pred_hb)
-        
+
         return HBondComparison(
             experimental_bonds=experimental_hbonds,
             predicted_bonds=predicted_hbonds,
             common_bonds=common_bonds,
             experimental_only=experimental_only,
             predicted_only=predicted_only,
-            bond_distance_differences=distance_differences
+            bond_distance_differences=distance_differences,
+            match_tiers=match_tiers
         )
 
     def compare_hydrogen_bonds_with_correspondence(self, experimental_hbonds: List[HydrogenBond],
                                                   predicted_hbonds: List[HydrogenBond],
-                                                  correspondence_map: Dict[str, str],
+                                                  correspondence_map: Dict,
                                                   tolerance: float = 0.5) -> HBondComparison:
         """
         Compare hydrogen bond networks using structural correspondence mapping
-        
-        This method fixes the critical issue where different residue numbering schemes
-        between experimental and predicted structures cause false negative matches.
-        Instead of direct residue ID matching, it uses the structural alignment
-        correspondence to properly identify equivalent bonds.
-        
+
+        This method addresses the case where different residue numbering schemes
+        between experimental and predicted structures cause false negative
+        matches: equivalent bonds are identified through the alignment
+        correspondence instead of direct residue-ID matching.
+
+        The correspondence map is the one produced by
+        alignment.create_correspondence_map: keys and values are
+        ``(chain_id, (heteroflag, resseq, icode))`` tuples. Bond residue
+        identifiers ('chain:resname:pos[icode]') are parsed into the same key
+        form via _parse_residue_identifier. (An earlier version checked the
+        string identifiers directly against the tuple-keyed map, so the strict
+        tier never hit and every match fell through to a residue-type-only
+        tier that matched any ARG to any ARG, inflating conservation rates —
+        review finding: F6.)
+
+        Matching tiers (recorded in ``match_tiers``):
+          - 'correspondence': both endpoint residues are mapped by the
+            correspondence AND the donor/acceptor atom names are identical.
+          - 'type_and_atom': no usable correspondence, but donor and acceptor
+            residue types and atom names are identical and the distance
+            difference is within ``tolerance``. Identity-gated: the earlier
+            version matched on residue type + distance alone, ignoring both
+            correspondence and atom identity.
+
         Args:
             experimental_hbonds: H-bonds from experimental structure
-            predicted_hbonds: H-bonds from predicted structure  
-            correspondence_map: Maps exp residue IDs to pred residue IDs
+            predicted_hbonds: H-bonds from predicted structure
+            correspondence_map: {(chain, (het, resseq, icode)):
+                                (chain, (het, resseq, icode))}
             tolerance: Distance tolerance for matching bonds (Angstroms)
-            
+
         Returns:
-            HBondComparison with proper correspondence-based matching
+            HBondComparison with correspondence-based matching and labeled tiers
         """
-        # Create reverse correspondence map (pred -> exp) for efficiency
-        reverse_correspondence = {v: k for k, v in correspondence_map.items()}
-        
         common_bonds = []
         experimental_only = []
         predicted_only = list(predicted_hbonds)  # Start with all predicted bonds
         distance_differences = {}
-        
+        match_tiers = {}
+        matched_pred_ids = set()  # id() of predicted bonds already matched
+
         # Process each experimental bond
         for exp_hb in experimental_hbonds:
             matched = False
-            
-            # Check if both donor and acceptor residues have correspondence
-            exp_donor_id = exp_hb.donor_residue
-            exp_acceptor_id = exp_hb.acceptor_residue
-            
-            if exp_donor_id in correspondence_map and exp_acceptor_id in correspondence_map:
-                # Get corresponding predicted residue IDs
-                pred_donor_id = correspondence_map[exp_donor_id]
-                pred_acceptor_id = correspondence_map[exp_acceptor_id]
-                
-                # Look for matching predicted bonds with corresponding residues
-                for i, pred_hb in enumerate(predicted_hbonds):
-                    if (pred_hb.donor_residue == pred_donor_id and 
-                        pred_hb.acceptor_residue == pred_acceptor_id):
-                        
-                        # Found a correspondence match - check if atoms are similar
-                        exp_donor_atom = exp_hb.donor_atom.split(':')[-1]  # Get atom name
-                        exp_acceptor_atom = exp_hb.acceptor_atom.split(':')[-1]
-                        pred_donor_atom = pred_hb.donor_atom.split(':')[-1] 
-                        pred_acceptor_atom = pred_hb.acceptor_atom.split(':')[-1]
-                        
-                        # Match if same atom types or within distance tolerance
-                        if ((exp_donor_atom == pred_donor_atom and exp_acceptor_atom == pred_acceptor_atom) or
-                            abs(pred_hb.distance - exp_hb.distance) <= tolerance):
-                            
-                            # This is a true match
-                            common_bonds.append((exp_hb, pred_hb))
-                            distance_differences[exp_hb.bond_id] = pred_hb.distance - exp_hb.distance
-                            
-                            # Remove from predicted_only list
-                            if pred_hb in predicted_only:
-                                predicted_only.remove(pred_hb)
-                            
-                            matched = True
-                            break
-            
-            if not matched:
-                # Try looser matching - same residue types in correspondence
-                for i, pred_hb in enumerate(predicted_hbonds):
-                    # Check if residue types match even if exact correspondence missing
-                    exp_donor_type = exp_hb.donor_residue.split(':')[1]  # Get residue type
-                    exp_acceptor_type = exp_hb.acceptor_residue.split(':')[1]
-                    pred_donor_type = pred_hb.donor_residue.split(':')[1]
-                    pred_acceptor_type = pred_hb.acceptor_residue.split(':')[1]
-                    
-                    if (exp_donor_type == pred_donor_type and 
-                        exp_acceptor_type == pred_acceptor_type and
-                        abs(pred_hb.distance - exp_hb.distance) <= tolerance):
-                        
-                        # Loose match based on residue types and distance
+
+            # --- Strict tier: correspondence on both endpoints + atom identity
+            exp_donor_key = _parse_residue_identifier(exp_hb.donor_residue)
+            exp_acceptor_key = _parse_residue_identifier(exp_hb.acceptor_residue)
+
+            if (exp_donor_key is not None and exp_acceptor_key is not None and
+                    exp_donor_key in correspondence_map and
+                    exp_acceptor_key in correspondence_map):
+                # Get corresponding predicted residue keys
+                pred_donor_key = correspondence_map[exp_donor_key]
+                pred_acceptor_key = correspondence_map[exp_acceptor_key]
+
+                exp_donor_atom = exp_hb.donor_atom.split(':')[-1]
+                exp_acceptor_atom = exp_hb.acceptor_atom.split(':')[-1]
+
+                for pred_hb in predicted_hbonds:
+                    if id(pred_hb) in matched_pred_ids:
+                        continue
+                    if (_parse_residue_identifier(pred_hb.donor_residue) == pred_donor_key and
+                            _parse_residue_identifier(pred_hb.acceptor_residue) == pred_acceptor_key and
+                            pred_hb.donor_atom.split(':')[-1] == exp_donor_atom and
+                            pred_hb.acceptor_atom.split(':')[-1] == exp_acceptor_atom):
+
+                        # This is a true match
                         common_bonds.append((exp_hb, pred_hb))
-                        distance_differences[f"{exp_hb.bond_id}~loose"] = pred_hb.distance - exp_hb.distance
-                        
+                        distance_differences[exp_hb.bond_id] = pred_hb.distance - exp_hb.distance
+                        match_tiers[exp_hb.bond_id] = 'correspondence'
+
                         if pred_hb in predicted_only:
                             predicted_only.remove(pred_hb)
-                        
+
+                        matched_pred_ids.add(id(pred_hb))
                         matched = True
                         break
-            
+
+            if not matched:
+                # --- Identity-gated fallback: same residue types AND same atom
+                # names, within the distance tolerance. Never matches on residue
+                # type alone.
+                exp_donor_type = exp_hb.donor_residue.split(':')[1]
+                exp_acceptor_type = exp_hb.acceptor_residue.split(':')[1]
+                exp_donor_atom = exp_hb.donor_atom.split(':')[-1]
+                exp_acceptor_atom = exp_hb.acceptor_atom.split(':')[-1]
+
+                for pred_hb in predicted_hbonds:
+                    if id(pred_hb) in matched_pred_ids:
+                        continue
+                    if (pred_hb.donor_residue.split(':')[1] == exp_donor_type and
+                            pred_hb.acceptor_residue.split(':')[1] == exp_acceptor_type and
+                            pred_hb.donor_atom.split(':')[-1] == exp_donor_atom and
+                            pred_hb.acceptor_atom.split(':')[-1] == exp_acceptor_atom and
+                            abs(pred_hb.distance - exp_hb.distance) <= tolerance):
+
+                        # Labeled fallback match (residue type + atom identity + distance)
+                        common_bonds.append((exp_hb, pred_hb))
+                        distance_differences[f"{exp_hb.bond_id}~loose"] = pred_hb.distance - exp_hb.distance
+                        match_tiers[f"{exp_hb.bond_id}~loose"] = 'type_and_atom'
+
+                        if pred_hb in predicted_only:
+                            predicted_only.remove(pred_hb)
+
+                        matched_pred_ids.add(id(pred_hb))
+                        matched = True
+                        break
+
             if not matched:
                 experimental_only.append(exp_hb)
-        
+
         return HBondComparison(
             experimental_bonds=experimental_hbonds,
             predicted_bonds=predicted_hbonds,
             common_bonds=common_bonds,
             experimental_only=experimental_only,
             predicted_only=predicted_only,
-            bond_distance_differences=distance_differences
+            bond_distance_differences=distance_differences,
+            match_tiers=match_tiers
         )
     
     def calculate_statistics(self, comparison: HBondComparison) -> HBondStatistics:
@@ -578,8 +695,8 @@ class HBondAnalyzer:
         
         return comparison, statistics
 
-    def analyze_structures_with_correspondence(self, experimental_path: Path, predicted_path: Path, 
-                                             correspondence_map: Dict[str, str]) -> Tuple[HBondComparison, HBondStatistics]:
+    def analyze_structures_with_correspondence(self, experimental_path: Path, predicted_path: Path,
+                                             correspondence_map: Dict) -> Tuple[HBondComparison, HBondStatistics, List[CriticalInteraction], Dict]:
         """
         Analyze hydrogen bond networks using structural correspondence mapping
         
@@ -589,12 +706,17 @@ class HBondAnalyzer:
         
         Args:
             experimental_path: Path to experimental structure
-            predicted_path: Path to predicted structure  
-            correspondence_map: Dict mapping experimental residue IDs to predicted residue IDs
-                               Format: {exp_chain:res_name:num -> pred_chain:res_name:num}
-            
+            predicted_path: Path to predicted structure
+            correspondence_map: Dict as produced by
+                alignment.create_correspondence_map, keyed and valued by
+                ``(chain_id, (heteroflag, resseq, icode))`` tuples. (An
+                earlier docstring claimed 'chain:res_name:num' strings here;
+                the code never produced them, and the comparison code never
+                reconciled the two formats — review finding: F6.)
+
         Returns:
-            (HBondComparison, HBondStatistics) with proper correspondence-based matching
+            (HBondComparison, HBondStatistics, critical_interactions,
+            critical_verification) with correspondence-based matching
         """
         # Load structures
         exp_structure = get_structure(experimental_path)
@@ -938,19 +1060,24 @@ class HBondAnalyzer:
         return critical_residues
     
     def _find_corresponding_residue(self, exp_residue, pred_structure, correspondence_map: Dict):
-        """Find corresponding residue in predicted structure using correspondence map"""
+        """Find corresponding residue in predicted structure using correspondence map.
+
+        The map is keyed by ``(chain_id, residue_id)`` with the full Bio.PDB
+        residue identifier (heteroflag, resseq, icode), as produced by
+        alignment.create_correspondence_map.
+        """
         exp_chain = exp_residue.get_parent().get_id()
-        exp_pos = exp_residue.get_id()[1]
-        
+        exp_res_id = exp_residue.get_id()
+
         # Look up in correspondence map
-        pred_info = correspondence_map.get((exp_chain, exp_pos))
+        pred_info = correspondence_map.get((exp_chain, exp_res_id))
         if not pred_info:
             return None
-            
-        pred_chain, pred_pos = pred_info
-        
+
+        pred_chain, pred_res_id = pred_info
+
         try:
-            return pred_structure[0][pred_chain][pred_pos]
+            return pred_structure[0][pred_chain][pred_res_id]
         except KeyError:
             return None
     
@@ -1117,9 +1244,11 @@ class HBondAnalyzer:
                     ci.found_in_experimental,
                     ci.found_in_predicted,
                     ci.is_conserved,
-                    f"{ci.experimental_distance:.3f}" if ci.experimental_distance else 'N/A',
-                    f"{ci.predicted_distance:.3f}" if ci.predicted_distance else 'N/A',
-                    f"{ci.distance_error:.3f}" if ci.distance_error else 'N/A',
+                    # 'is not None', not truthiness: a genuine 0.0 distance is
+                    # a measurement, only None means missing (review finding F18).
+                    f"{ci.experimental_distance:.3f}" if ci.experimental_distance is not None else 'N/A',
+                    f"{ci.predicted_distance:.3f}" if ci.predicted_distance is not None else 'N/A',
+                    f"{ci.distance_error:.3f}" if ci.distance_error is not None else 'N/A',
                     status
                 ])
     

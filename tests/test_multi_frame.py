@@ -1,6 +1,11 @@
 """
-test_multi_frame_alignment.py
-Test script for the multi-frame alignment functionality
+Tests for the multi-frame alignment functionality.
+
+The old version wrapped the whole operation under test in
+``try/except -> pytest.skip`` and skipped the AlignmentResult constructor
+test on TypeError — both fail-green patterns (doctrine review 2026-12-10,
+finding F11). Failures now surface; the tests run against the data that
+ships in tests/data.
 """
 
 import pytest
@@ -16,19 +21,19 @@ from biostructbenchmark.core.io import get_structure
 
 class TestMultiFrameAlignment:
     """Test suite for multi-frame alignment functionality"""
-    
+
     def test_residue_rmsd_dataclass(self):
         """Test ResidueRMSD dataclass functionality"""
         residue_rmsd = ResidueRMSD(
             residue_id="A:123",
-            residue_type="ALA", 
+            residue_type="ALA",
             chain_id="A",
             position=123,
             rmsd=1.5,
             atom_count=10,
             molecule_type="protein"
         )
-        
+
         assert residue_rmsd.residue_id == "A:123"
         assert residue_rmsd.residue_type == "ALA"
         assert residue_rmsd.rmsd == 1.5
@@ -40,59 +45,55 @@ class TestMultiFrameAlignment:
         return Path(__file__).parent / "data"
 
     def test_multi_frame_alignment_with_test_data(self, test_data_dir):
-        """Test multi-frame alignment with actual structures if available"""
+        """Test multi-frame alignment on the real test structures.
+
+        All three reference frames must come back as AlignmentResults with
+        non-negative RMSDs — no exception-swallowing skip.
+        """
         exp_path = test_data_dir / "proteins_pdb" / "p456_02_experimental.pdb"
         pred_path = test_data_dir / "proteins_cif" / "p456_02_predicted.cif"
-        
-        if not exp_path.exists() or not pred_path.exists():
-            pytest.skip("Test data not found")
-        
-        try:
-            # Load structures
-            exp_structure = get_structure(exp_path)
-            pred_structure = get_structure(pred_path)
-            
-            # Run multi-frame alignment
-            results = align_structures_three_frames(exp_structure, pred_structure)
-            
-            # Check that we get results
-            assert isinstance(results, dict), "Should return dictionary of results"
-            
-            # Check for expected keys
-            expected_keys = ['global', 'dna_centric', 'protein_centric']
-            for key in expected_keys:
-                if key in results:
-                    result = results[key]
-                    assert hasattr(result, 'overall_rmsd'), f"Result {key} should have overall_rmsd"
-                    assert result.overall_rmsd >= 0, f"RMSD should be non-negative for {key}"
-            
-            print("✓ Multi-frame alignment test passed")
-            
-        except Exception as e:
-            pytest.skip(f"Multi-frame alignment failed: {e}")
+        assert exp_path.exists(), f"test data missing: {exp_path}"
+        assert pred_path.exists(), f"test data missing: {pred_path}"
+
+        # Load structures
+        exp_structure = get_structure(exp_path)
+        pred_structure = get_structure(pred_path)
+        assert exp_structure is not None and pred_structure is not None
+
+        # Run multi-frame alignment
+        results = align_structures_three_frames(exp_structure, pred_structure)
+
+        assert isinstance(results, dict), "Should return dictionary of results"
+
+        # All three reference frames must be present
+        expected_keys = ['global', 'dna_centric', 'protein_centric']
+        for key in expected_keys:
+            assert key in results, f"Missing reference frame: {key}"
+            result = results[key]
+            assert isinstance(result, AlignmentResult)
+            assert hasattr(result, 'overall_rmsd'), f"Result {key} should have overall_rmsd"
+            assert result.overall_rmsd >= 0, f"RMSD should be non-negative for {key}"
+
 
     def test_alignment_result_attributes(self):
-        """Test that AlignmentResult has expected attributes"""
-        # Create a minimal alignment result for testing
-        try:
-            result = AlignmentResult(
-                overall_rmsd=2.5,
-                residue_rmsds=[],
-                chain_rmsds=[], 
-                transformation_matrix=np.eye(4),
-                rotation_matrix=np.eye(3),
-                translation_vector=np.zeros(3),
-                aligned_atom_count=100,
-                reference_frame="test"
-            )
-            
-            assert result.overall_rmsd == 2.5
-            assert result.aligned_atom_count == 100
-            assert result.reference_frame == "test"
-            
-        except TypeError:
-            # If AlignmentResult doesn't accept these parameters, skip
-            pytest.skip("AlignmentResult constructor not compatible with test")
+        """Test that AlignmentResult carries the full current constructor."""
+        result = AlignmentResult(
+            overall_rmsd=2.5,
+            residue_rmsds=[],
+            chain_rmsds=[],
+            transformation_matrix=np.eye(4),
+            rotation_matrix=np.eye(3),
+            translation_vector=np.zeros(3),
+            aligned_atom_count=100,
+            reference_frame="test",
+            aligned_predicted_structure=None,
+            reference_structure=None
+        )
+
+        assert result.overall_rmsd == 2.5
+        assert result.aligned_atom_count == 100
+        assert result.reference_frame == "test"
+        assert result.chain_rmsds == []
 
 
 if __name__ == "__main__":

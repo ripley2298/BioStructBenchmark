@@ -1,142 +1,121 @@
 #!/usr/bin/env python3
 """
-Test all BioStructBenchmark dependencies are properly installed and compatible
+Test that BioStructBenchmark's dependencies and modules are importable.
+
+Rewritten per doctrine review 2026-12-10 (finding F11):
+- The old version returned True/False from pytest tests, which pytest
+  ignores — missing seaborn/networkx "passed" silently. Now: real asserts.
+- Core dependencies (pyproject [project.dependencies]) must import;
+  optional extras (seaborn, networkx, scikit-learn, py3dmol) are reported,
+  not required — the package must work without them (that contract is
+  pinned by tests/test_review_fixes_optional_imports.py).
+- The phantom modules core.curves_integration / core.curves_visualization
+  never existed; the real CURVES+ module is analysis.curves.
 """
 
-def test_dependencies():
-    """Test that all dependencies import correctly with versions"""
-    print("🔍 Testing BioStructBenchmark dependencies...")
-    
-    # Test core dependencies
-    dependencies = [
-        ("BioPython", "Bio", "Bio.__version__"),
-        ("NumPy", "numpy", "numpy.__version__"),
-        ("Pandas", "pandas", "pandas.__version__"),
-        ("Matplotlib", "matplotlib", "matplotlib.__version__"),
-        ("SciPy", "scipy", "scipy.__version__"),
-        ("Seaborn", "seaborn", "seaborn.__version__"),
-        ("NetworkX", "networkx", "networkx.__version__"),
-    ]
-    
-    results = {}
-    
-    for name, import_name, version_attr in dependencies:
+import importlib
+
+# Required: mirrors pyproject [project.dependencies]
+CORE_DEPENDENCIES = [
+    ("BioPython", "Bio"),
+    ("NumPy", "numpy"),
+    ("Pandas", "pandas"),
+    ("Matplotlib", "matplotlib"),
+    ("SciPy", "scipy"),
+]
+
+# Optional: mirrors pyproject [project.optional-dependencies] extras
+OPTIONAL_DEPENDENCIES = [
+    ("Seaborn", "seaborn", "visualization"),
+    ("NetworkX", "networkx", "dna-analysis"),
+    ("scikit-learn", "sklearn", "pca"),
+    ("py3Dmol", "py3Dmol", "visualization"),
+]
+
+# Modules that must import on a core-only install (all optional heavy
+# imports inside them are guarded — see the optional-imports test file).
+REQUIRED_MODULES = [
+    "biostructbenchmark.core.io",
+    "biostructbenchmark.core.alignment",
+    "biostructbenchmark.core.metrics",
+    "biostructbenchmark.analysis.bfactor",
+    "biostructbenchmark.analysis.consensus",
+    "biostructbenchmark.analysis.mutations",
+    "biostructbenchmark.analysis.secondary",
+    "biostructbenchmark.analysis.curves",
+    "biostructbenchmark.analysis.pca",
+    "biostructbenchmark.analysis.dssr",
+    "biostructbenchmark.analysis.hbond",
+    "biostructbenchmark.visualization.pca_plots",
+    "biostructbenchmark.visualization.curves_plots",
+    "biostructbenchmark.visualization.residue_plots",
+    "biostructbenchmark.visualization.structure",
+    "biostructbenchmark.cli",
+    "biostructbenchmark.__main__",
+]
+
+
+def test_core_dependencies_importable():
+    """Every pyproject core dependency must import."""
+    missing = []
+    for name, module_name in CORE_DEPENDENCIES:
         try:
-            module = __import__(import_name)
-            version = eval(version_attr)
-            print(f"  ✅ {name}: {version}")
-            results[name] = True
+            importlib.import_module(module_name)
         except ImportError:
-            print(f"  ❌ {name}: Not installed")
-            results[name] = False
-        except AttributeError:
-            print(f"  ⚠️ {name}: Installed but version unknown")
-            results[name] = True
-        except Exception as e:
-            print(f"  ⚠️ {name}: Error getting version - {e}")
-            results[name] = True
-    
-    # Summary
-    installed = sum(results.values())
-    total = len(results)
-    
-    print(f"\n📊 Dependency Status: {installed}/{total} installed")
-    
-    if installed == total:
-        print("🎉 All dependencies are properly installed!")
-        return True
-    else:
-        missing = [name for name, installed in results.items() if not installed]
-        print(f"❌ Missing dependencies: {', '.join(missing)}")
-        print(f"💡 Install with: pip install {' '.join(dep.lower().replace('biopython', 'biopython') for dep in missing)}")
-        return False
+            missing.append(name)
+    assert not missing, (
+        f"core dependencies missing: {', '.join(missing)} — "
+        "pip install -e '.[test]'"
+    )
 
-def test_biostructbenchmark_imports():
-    """Test that BioStructBenchmark modules import correctly"""
-    print("\n🧬 Testing BioStructBenchmark module imports...")
-    
-    modules = [
-        ("Core IO", "biostructbenchmark.core.io"),
-        ("Core Alignment", "biostructbenchmark.core.alignment"),  
-        ("CURVES+ Integration", "biostructbenchmark.core.curves_integration"),
-        ("CURVES+ Visualization", "biostructbenchmark.core.curves_visualization"),
-        ("CLI", "biostructbenchmark.cli"),
-        ("Main Entry", "biostructbenchmark.__main__"),
-    ]
-    
-    results = {}
-    
-    for name, module_name in modules:
+
+def test_optional_dependency_report():
+    """Optional extras are availability info, never a failure.
+
+    This test asserts the *report* is honest: each optional package is
+    either importable or genuinely absent, and the package-level contract
+    (importable without them) is checked in test_required_modules_importable
+    and tests/test_review_fixes_optional_imports.py.
+    """
+    report = {}
+    for name, module_name, extra in OPTIONAL_DEPENDENCIES:
         try:
-            __import__(module_name)
-            print(f"  ✅ {name}: OK")
-            results[name] = True
-        except ImportError as e:
-            print(f"  ❌ {name}: Import failed - {e}")
-            results[name] = False
-        except Exception as e:
-            print(f"  ⚠️ {name}: Import succeeded but error - {e}")
-            results[name] = True
-    
-    # Summary
-    working = sum(results.values())
-    total = len(results)
-    
-    print(f"\n📊 Module Status: {working}/{total} working")
-    
-    return working == total
+            module = importlib.import_module(module_name)
+            version = getattr(module, '__version__', 'unknown')
+            report[name] = f"installed ({version})"
+        except ImportError:
+            report[name] = f"not installed (optional extra: {extra})"
+    # Informational; the assertion is that the probe ran for all four.
+    assert len(report) == len(OPTIONAL_DEPENDENCIES)
 
-def test_version_compatibility():
-    """Test that dependency versions are compatible"""
-    print("\n🔄 Testing version compatibility...")
-    
-    try:
-        # Test key integrations
-        import Bio
-        import numpy as np
-        import pandas as pd
-        import matplotlib.pyplot as plt
-        
-        print("  ✅ BioPython + NumPy integration")
-        print("  ✅ Pandas + NumPy integration") 
-        print("  ✅ Matplotlib ready")
-        
-        # Test if we can create basic objects
-        test_array = np.array([1, 2, 3])
-        test_df = pd.DataFrame({'x': test_array})
-        
-        print("  ✅ Basic NumPy/Pandas operations work")
-        
-        return True
-        
-    except Exception as e:
-        print(f"  ❌ Compatibility issue: {e}")
-        return False
+
+def test_required_modules_importable():
+    """All real package modules import on a core-only install."""
+    failed = {}
+    for module_name in REQUIRED_MODULES:
+        try:
+            importlib.import_module(module_name)
+        except Exception as e:  # noqa: BLE001 — report, don't crash the loop
+            failed[module_name] = f"{type(e).__name__}: {e}"
+    assert not failed, "module import failures:\n" + "\n".join(
+        f"  {m}: {err}" for m, err in failed.items()
+    )
+
+
+def test_core_integrations_work():
+    """Basic cross-library integration: numpy arrays flow through pandas."""
+    import numpy as np
+    import pandas as pd
+
+    test_array = np.array([1.0, 2.0, 3.0])
+    test_df = pd.DataFrame({'x': test_array})
+    assert test_df['x'].sum() == 6.0
+    assert test_array.shape == (3,)
+
 
 if __name__ == "__main__":
-    print("🧬 BioStructBenchmark Dependency Test")
-    print("=" * 50)
-    
-    # Run all tests
-    deps_ok = test_dependencies()
-    modules_ok = test_biostructbenchmark_imports()  
-    compat_ok = test_version_compatibility()
-    
-    print("\n" + "=" * 50)
-    print("📊 OVERALL STATUS:")
-    
-    if deps_ok and modules_ok and compat_ok:
-        print("🎉 SUCCESS: All dependencies and modules working!")
-        print("\nReady to run:")
-        print("  python -m biostructbenchmark --help")
-        print("  python advanced_integration_test.py")
-    elif deps_ok and not modules_ok:
-        print("⚠️ PARTIAL: Dependencies OK, but module import issues")
-        print("💡 Check your package installation: pip install -e .")
-    elif not deps_ok:
-        print("❌ FAILED: Missing dependencies")
-        print("💡 Install missing packages first")
-    else:
-        print("⚠️ MIXED: Some issues detected")
-        
-    print(f"\nStatus: Dependencies {'✅' if deps_ok else '❌'} | Modules {'✅' if modules_ok else '❌'} | Compatibility {'✅' if compat_ok else '❌'}")
+    test_core_dependencies_importable()
+    test_optional_dependency_report()
+    test_required_modules_importable()
+    test_core_integrations_work()
+    print("dependency check OK")

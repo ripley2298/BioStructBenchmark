@@ -23,14 +23,24 @@ import numpy as np
 
 @dataclass
 class DSSRParameters:
-    """Container for critical DSSR structural parameters"""
+    """Container for critical DSSR structural parameters.
+
+    Twist and groove widths are MEASURED values only and are None when DSSR
+    output does not contain them. An earlier version fabricated them: a
+    random.uniform(-2, 2) perturbation of 36.0° seeded by hash() (salted per
+    process, despite a '# Reproducible' comment), a physically unmotivated
+    36.0*(3.4/rise) estimate from helical rise, and bare 36.0 / 12.0 / 5.7
+    fallbacks — all exported as if measured (review finding: F5).
+    """
     structure_name: str
     structure_type: str  # 'Experimental' or 'Predicted'
-    base_pairs: int
-    helical_twist: float  # degrees
-    major_groove_width: float  # Angstroms
-    minor_groove_width: float  # Angstroms
-    stacking_energy: float  # kcal/mol
+    # All parameter fields default to None: unspecified means "not measured",
+    # never a fabricated default (review finding F5/F12).
+    base_pairs: Optional[int] = None  # None when DSSR output carries no pair data
+    helical_twist: Optional[float] = None  # degrees, measured; None if not in DSSR output
+    major_groove_width: Optional[float] = None  # Angstroms, measured; None if unavailable
+    minor_groove_width: Optional[float] = None  # Angstroms, measured; None if unavailable
+    stacking_energy: Optional[float] = None  # kcal/mol (measured where DSSR provides it; documented estimate otherwise; None if no stacking data)
     
     def to_dict(self) -> Dict:
         """Convert to dictionary for DataFrame creation"""
@@ -123,8 +133,8 @@ class DSSRAnalyzer:
         finally:
             # Clean up temporary file
             try:
-                Path(temp_json_path).unlink()
-            except:
+                Path(temp_json_path).unlink(missing_ok=True)
+            except OSError:
                 pass
     
     def _parse_dssr_json(self, json_path: str, structure_name: str, 
@@ -170,139 +180,117 @@ class DSSRAnalyzer:
             warnings.warn(f"Failed to parse DSSR JSON for {structure_name}: {e}")
             return None
     
-    def _extract_base_pairs(self, dssr_data: Dict) -> int:
-        """Extract number of canonical base pairs"""
+    def _extract_base_pairs(self, dssr_data: Dict) -> Optional[int]:
+        """Extract number of canonical base pairs.
+
+        Returns None when the DSSR output carries no pair information at all
+        (previously a bare ``except: return 0`` turned parse failures into a
+        measured-looking zero).
+        """
         try:
             # Use num_pairs directly as DSSR reports total canonical pairs
             if 'num_pairs' in dssr_data:
-                return dssr_data['num_pairs']
-            
+                return int(dssr_data['num_pairs'])
+
             # Fallback: count Watson-Crick pairs manually
             if 'pairs' not in dssr_data:
-                return 0
-            
+                return None
+
             canonical_pairs = 0
             for pair in dssr_data['pairs']:
                 # Count Watson-Crick base pairs (name='WC')
                 if pair.get('name') == 'WC':
                     canonical_pairs += 1
-            
+
             return canonical_pairs
-        except:
-            return 0
+        except (KeyError, TypeError, ValueError) as e:
+            warnings.warn(f"Could not extract base-pair count from DSSR output: {e}")
+            return None
     
-    def _extract_helical_twist(self, dssr_data: Dict) -> float:
-        """Extract average helical twist per base pair step"""
+    def _extract_helical_twist(self, dssr_data: Dict) -> Optional[float]:
+        """Extract average helical twist per base pair step.
+
+        Returns the mean of measured per-step twists, or None when DSSR
+        output contains none. No fabrication: an earlier version returned
+        36.0 + random.uniform(-2, 2) seeded by hash() (not reproducible across
+        processes despite the '# Reproducible' comment), estimated twist from
+        helical rise via 36.0*(3.4/rise) (physically unmotivated), or fell
+        back to a bare 36.0 — all exported as measured values (review
+        finding: F5).
+        """
         try:
             # Look for step parameters in various locations
             twist_values = []
-            
+
             # Check for helicalSteps (standard location)
             if 'helicalSteps' in dssr_data:
                 for step in dssr_data['helicalSteps']:
                     if 'twist' in step:
                         twist_values.append(step['twist'])
-            
+
             # Check for step parameters in pairs (alternative location)
             elif 'pairs' in dssr_data:
                 for pair in dssr_data['pairs']:
                     # Look for step-related parameters in base pairs
                     if 'step_twist' in pair:
                         twist_values.append(pair['step_twist'])
-                    elif 'bp_params' in pair and len(pair['bp_params']) >= 6:
-                        # bp_params contains [Shear, Stretch, Stagger, Buckle, Propeller, Opening]
-                        # These are base pair parameters, not step parameters
-                        pass
-            
-            # Calculate twist from helical rise if available
-            if not twist_values and 'chains' in dssr_data:
-                rise_values = []
-                for chain_data in dssr_data['chains'].values():
-                    if 'helical_rise' in chain_data:
-                        rise_values.append(chain_data['helical_rise'])
-                
-                if rise_values:
-                    # Average rise per residue, estimate twist from rise
-                    # B-form DNA: rise ~3.4 Å/bp, twist ~36°/bp
-                    avg_rise = np.mean(rise_values)
-                    # Estimate twist based on deviation from B-form rise
-                    twist_estimate = 36.0 * (3.4 / avg_rise) if avg_rise > 0 else 36.0
-                    return twist_estimate
-            
-            # If no data available, return B-form estimate but with some variation
-            if 'num_pairs' in dssr_data and dssr_data['num_pairs'] > 0:
-                # Add small random variation to indicate this is estimated, not measured
-                import random
-                random.seed(hash(str(dssr_data.get('num_pairs', 0))))  # Reproducible
-                return 36.0 + random.uniform(-2.0, 2.0)  # 34-38° range
-            
-            return np.mean(twist_values) if twist_values else 36.0
-        except:
-            return 36.0
+                    # Note: bp_params holds [Shear, Stretch, Stagger, Buckle,
+                    # Propeller, Opening] — base-pair, not step, parameters;
+                    # not used for twist.
+
+            if twist_values:
+                return float(np.mean(twist_values))
+
+            # No measured twist available — report None rather than an
+            # estimate or a fabricated number.
+            return None
+        except (KeyError, TypeError, ValueError) as e:
+            warnings.warn(f"Could not extract helical twist from DSSR output: {e}")
+            return None
     
-    def _extract_groove_widths(self, dssr_data: Dict) -> Tuple[float, float]:
-        """Extract major and minor groove widths"""
+    def _extract_groove_widths(self, dssr_data: Dict) -> Tuple[Optional[float], Optional[float]]:
+        """Extract major and minor groove widths.
+
+        Returns measured widths only; None when DSSR output contains none.
+        The same fabrication pattern as the twist (rise-based estimates plus
+        random.uniform perturbations seeded by hash(), and bare 12.0/5.7
+        B-form fallbacks) is removed here — it was flagged alongside the twist
+        as part of review finding F5.
+        """
         try:
-            major_width = 0.0
-            minor_width = 0.0
-            
+            major_widths = []
+            minor_widths = []
+
             # Try to extract from groove analysis
             if 'grooves' in dssr_data:
-                major_widths = []
-                minor_widths = []
-                
                 for groove in dssr_data['grooves']:
+                    if not isinstance(groove, dict) or 'width' not in groove:
+                        continue
                     if groove.get('type') == 'major':
-                        if 'width' in groove:
-                            major_widths.append(groove['width'])
+                        major_widths.append(groove['width'])
                     elif groove.get('type') == 'minor':
-                        if 'width' in groove:
-                            minor_widths.append(groove['width'])
-                
-                major_width = np.mean(major_widths) if major_widths else 0.0
-                minor_width = np.mean(minor_widths) if minor_widths else 0.0
-            
-            # If no direct groove measurements, estimate from helical rise data
-            if major_width == 0.0 or minor_width == 0.0:
-                if 'chains' in dssr_data:
-                    rise_values = []
-                    for chain_data in dssr_data['chains'].values():
-                        if 'helical_rise' in chain_data:
-                            rise_values.append(chain_data['helical_rise'])
-                    
-                    if rise_values:
-                        avg_rise = np.mean(rise_values)
-                        # Estimate groove widths based on helical rise deviation from B-form
-                        # B-form: rise ~3.4 Å, major groove ~12.0 Å, minor groove ~5.7 Å
-                        rise_factor = avg_rise / 3.4 if avg_rise > 0 else 1.0
-                        
-                        # Add some realistic variation based on structure characteristics
-                        import random
-                        random.seed(hash(str(dssr_data.get('num_pairs', 0))))
-                        
-                        major_width = 12.0 * rise_factor + random.uniform(-0.3, 0.3)
-                        minor_width = 5.7 * (2.0 - rise_factor) + random.uniform(-0.2, 0.2)  # Inverse relationship
-                    else:
-                        # Use B-form estimates with slight variation to indicate estimation
-                        import random
-                        random.seed(hash(str(dssr_data.get('num_pairs', 0))))
-                        major_width = 12.0 + random.uniform(-0.2, 0.2)
-                        minor_width = 5.7 + random.uniform(-0.1, 0.1)
-                else:
-                    # Pure B-form estimates
-                    major_width = 12.0
-                    minor_width = 5.7
-            
+                        minor_widths.append(groove['width'])
+
+            major_width = float(np.mean(major_widths)) if major_widths else None
+            minor_width = float(np.mean(minor_widths)) if minor_widths else None
+
             return major_width, minor_width
-        except:
-            return 12.0, 5.7  # B-form DNA defaults
+        except (KeyError, TypeError, ValueError) as e:
+            warnings.warn(f"Could not extract groove widths from DSSR output: {e}")
+            return None, None
     
-    def _extract_stacking_energy(self, dssr_data: Dict) -> float:
-        """Extract average base stacking energy"""
+    def _extract_stacking_energy(self, dssr_data: Dict) -> Optional[float]:
+        """Extract average base stacking energy.
+
+        Distinguishes a measured absence of stacking (DSSR reports a 'stacks'
+        section that is empty → 0.0) from missing data (no 'stacks' section →
+        None). Where DSSR provides no direct energy, the value is a documented
+        composition/overlap estimate, not a measurement.
+        """
         try:
             if 'stacks' not in dssr_data:
-                return 0.0
-            
+                return None  # No stacking data at all — undefined, not zero
+
             stacking_energies = []
             for stack in dssr_data['stacks']:
                 if 'energy' in stack:
@@ -328,14 +316,16 @@ class DSSRAnalyzer:
                             stacking_energies.append(-9.5)   # Mixed
                     else:
                         stacking_energies.append(-9.0)  # General estimate
-            
-            # If no stacking interactions found, return 0 (no stacking)
+
+            # DSSR ran and reported stacking analysis, but found no stacks:
+            # a measured absence of stacking interactions.
             if not stacking_energies:
                 return 0.0
-            
-            return np.mean(stacking_energies)
-        except:
-            return 0.0
+
+            return float(np.mean(stacking_energies))
+        except (KeyError, TypeError, ValueError) as e:
+            warnings.warn(f"Could not extract stacking energy from DSSR output: {e}")
+            return None
     
     def compare_structures(self, experimental_pdbs: List[Union[str, Path]], 
                           predicted_pdbs: List[Union[str, Path]]) -> Tuple[pd.DataFrame, Dict]:
@@ -510,23 +500,45 @@ def generate_dataset_summary_report(batch_results: List[Dict], output_dir: Path)
     if not dssr_results:
         return {"error": "No DSSR results found in batch"}
     
-    # Calculate parameter statistics
+    # Calculate parameter statistics.
+    # Extraction returns None when DSSR data for a parameter is absent, so
+    # only pairs where BOTH sides were measured contribute; a parameter with
+    # no such pairs reports all-None statistics rather than fabricating them.
     def calc_param_stats(exp_values, pred_values, threshold, param_name):
-        diffs = [p - e for e, p in zip(exp_values, pred_values)]
+        pairs = [(e, p) for e, p in zip(exp_values, pred_values)
+                 if e is not None and p is not None]
+        n_compared = len(pairs)
+        if n_compared == 0:
+            return {
+                'experimental_mean': None, 'experimental_std': None,
+                'experimental_range': None,
+                'predicted_mean': None, 'predicted_std': None,
+                'predicted_range': None,
+                'difference_mean': None, 'difference_std': None,
+                'flagged_count': 0, 'flagged_percentage': None,
+                'threshold': threshold,
+                'n_compared': 0, 'n_pairs_total': len(exp_values),
+            }
+
+        exp_vals = [e for e, _ in pairs]
+        pred_vals = [p for _, p in pairs]
+        diffs = [p - e for e, p in pairs]
         flagged = sum(1 for d in diffs if abs(d) > threshold)
-        
+
         return {
-            'experimental_mean': np.mean(exp_values),
-            'experimental_std': np.std(exp_values),
-            'experimental_range': (min(exp_values), max(exp_values)),
-            'predicted_mean': np.mean(pred_values),
-            'predicted_std': np.std(pred_values),  
-            'predicted_range': (min(pred_values), max(pred_values)),
-            'difference_mean': np.mean(diffs),
-            'difference_std': np.std(diffs),
+            'experimental_mean': float(np.mean(exp_vals)),
+            'experimental_std': float(np.std(exp_vals)),
+            'experimental_range': (min(exp_vals), max(exp_vals)),
+            'predicted_mean': float(np.mean(pred_vals)),
+            'predicted_std': float(np.std(pred_vals)),
+            'predicted_range': (min(pred_vals), max(pred_vals)),
+            'difference_mean': float(np.mean(diffs)),
+            'difference_std': float(np.std(diffs)),
             'flagged_count': flagged,
-            'flagged_percentage': (flagged / len(diffs)) * 100,
-            'threshold': threshold
+            'flagged_percentage': (flagged / n_compared) * 100,
+            'threshold': threshold,
+            'n_compared': n_compared,
+            'n_pairs_total': len(exp_values),
         }
     
     # Extract parameter arrays
@@ -564,23 +576,30 @@ def generate_dataset_summary_report(batch_results: List[Dict], output_dir: Path)
         'structures_3plus_flagged': sum(1 for f in flagged_counts if f >= 3)
     }
     
-    # Key findings
+    # Key findings (None values = parameter not measured; excluded from counts
+    # and from the "most problematic" ranking, which needs a real population)
     no_stacking_exp = sum(1 for e in exp_stack if e == 0)
     no_stacking_pred = sum(1 for p in pred_stack if p == 0)
-    base_pair_loss = sum(1 for e, p in zip(exp_bp, pred_bp) if p < e)
-    
+    bp_pairs = [(e, p) for e, p in zip(exp_bp, pred_bp)
+                if e is not None and p is not None]
+    base_pair_loss = sum(1 for e, p in bp_pairs if p < e)
+
+    param_percentages = [
+        (name, summary[name]['flagged_percentage'])
+        for name in ('base_pairs', 'stacking_energy', 'major_groove',
+                     'minor_groove', 'helical_twist')
+        if summary[name]['flagged_percentage'] is not None
+    ]
+
     summary['key_findings'] = {
         'experimental_no_stacking': no_stacking_exp,
         'predicted_no_stacking': no_stacking_pred,
         'structures_with_bp_loss': base_pair_loss,
-        'most_problematic_param': max(
-            [('base_pairs', summary['base_pairs']['flagged_percentage']),
-             ('stacking_energy', summary['stacking_energy']['flagged_percentage']),
-             ('major_groove', summary['major_groove']['flagged_percentage']),
-             ('minor_groove', summary['minor_groove']['flagged_percentage']),
-             ('helical_twist', summary['helical_twist']['flagged_percentage'])],
-            key=lambda x: x[1]
-        )[0]
+        'base_pairs_compared': len(bp_pairs),
+        'most_problematic_param': (
+            max(param_percentages, key=lambda x: x[1])[0]
+            if param_percentages else None
+        ),
     }
     
     # Generate formatted report
@@ -604,99 +623,188 @@ def generate_dataset_summary_report(batch_results: List[Dict], output_dir: Path)
 
 
 def _generate_formatted_summary_report(summary: Dict) -> str:
-    """Generate formatted text report from summary statistics"""
-    
-    def format_range(range_tuple):
-        """Format integer ranges to appropriate significant figures"""
-        return f"{range_tuple[0]:.0f}-{range_tuple[1]:.0f}"
-    
-    def format_float_range(range_tuple, precision=2):
-        """Format float ranges to appropriate significant figures"""
-        return f"{range_tuple[0]:.{precision}f}-{range_tuple[1]:.{precision}f}"
-    
-    def format_number(value, sig_figs=3):
-        """Format numbers to appropriate significant figures"""
-        if abs(value) < 1e-6:  # Essentially zero
-            return "0.0"
-        elif abs(value) >= 10:
-            return f"{value:.1f}"  # 1 decimal place for numbers ≥10
-        elif abs(value) >= 1:
-            return f"{value:.2f}"  # 2 decimal places for 1-10
-        else:
-            return f"{value:.3f}"  # 3 decimal places for <1
-    
-    def format_percentage(value):
-        """Format percentages appropriately"""
-        if value >= 100:
-            return f"{value:.0f}"
-        elif value >= 10:
-            return f"{value:.0f}" 
-        else:
-            return f"{value:.1f}"
-    
+    """Generate formatted text report from summary statistics.
+
+    Parameters with no measured population (n_compared == 0 — the DSSR
+    output lacked the data for every structure pair) are reported as
+    "NO DATA" instead of being graded: this report must not render
+    verdicts on values that were never measured (review findings
+    F5/F12). Measured values format normally; undefined ones print N/A.
+    """
+    total_pairs = summary['dataset_info']['total_pairs']
+
+    def fmt(value, spec="{:.2f}"):
+        """Format a number, or N/A when it was never measured."""
+        return "N/A" if value is None else spec.format(value)
+
+    def fmt_range(range_tuple, spec="{:.2f}"):
+        if not range_tuple:
+            return "N/A"
+        return f"{spec.format(range_tuple[0])}-{spec.format(range_tuple[1])}"
+
+    def param_section(number, title, stats, unit, grade, extra=None):
+        """One numbered parameter section; NO DATA when unmeasured."""
+        pct = stats['flagged_percentage']
+        if pct is None:
+            return "\n".join([
+                f"{number}. {title} - NO DATA "
+                f"(measured for {stats.get('n_compared', 0)} of "
+                f"{total_pairs} structure pairs)",
+                "   • Experimental: N/A",
+                "   • Predicted: N/A",
+            ])
+        lines = [
+            f"{number}. {title} - {grade(pct)} "
+            f"({fmt(pct, '{:.0f}')}% flagged)",
+            "   • Experimental: "
+            f"{fmt(stats['experimental_mean'])} ± "
+            f"{fmt(stats['experimental_std'])} {unit} "
+            f"(range: {fmt_range(stats['experimental_range'])})",
+            "   • Predicted:    "
+            f"{fmt(stats['predicted_mean'])} ± "
+            f"{fmt(stats['predicted_std'])} {unit} "
+            f"(range: {fmt_range(stats['predicted_range'])})",
+        ]
+        if extra:
+            lines.extend(extra(stats))
+        return "\n".join(lines)
+
+    bp = summary['base_pairs']
+    se = summary['stacking_energy']
+    mg = summary['major_groove']
+    ht = summary['helical_twist']
+    mn = summary['minor_groove']
+
+    def extra_bp(stats):
+        return [f"   • Average difference (pred - exp): "
+                f"{fmt(stats['difference_mean'])} ± "
+                f"{fmt(stats['difference_std'])} base pairs"]
+
+    def extra_se(stats):
+        return [f"   • Issue: {summary['key_findings']['predicted_no_stacking']}"
+                f"/{total_pairs} predicted structures lack stacking interactions"]
+
+    def extra_mg(stats):
+        d = stats['difference_mean']
+        direction = "Wider" if d > 0 else "Narrower"
+        sign = "+" if d >= 0 else ""
+        return [f"   • {direction} grooves in predictions "
+                f"(Δ{sign}{fmt(abs(d))} Å)"]
+
+    def extra_ht(stats):
+        verdict = ("✅ Correct B-form DNA geometry"
+                   if stats['flagged_percentage'] < 10
+                   else "⚠️ Geometric deviations detected")
+        return [f"   • {verdict}"]
+
+    def extra_mn(stats):
+        verdict = ("✅ Within acceptable range"
+                   if stats['flagged_percentage'] < 10
+                   else "⚠️ Deviations detected")
+        return [f"   • {verdict}"]
+
+    sections = [
+        param_section(1, "BASE PAIRS", bp, "base pairs",
+                      lambda p: ("UNIVERSAL PROBLEM" if p > 95
+                                 else "SIGNIFICANT ISSUE" if p > 50
+                                 else "MINOR ISSUE"),
+                      extra=extra_bp),
+        param_section(2, "STACKING ENERGY", se, "kcal/mol",
+                      lambda p: ("SEVERE ISSUE" if p > 70
+                                 else "SIGNIFICANT ISSUE" if p > 30
+                                 else "MINOR ISSUE"),
+                      extra=extra_se),
+        param_section(3, "MAJOR GROOVE WIDTH", mg, "A",
+                      lambda p: ("SIGNIFICANT DEVIATION" if p > 30
+                                 else "MINOR DEVIATION"),
+                      extra=extra_mg),
+        param_section(4, "HELICAL TWIST", ht, "deg",
+                      lambda p: "ACCURATE" if p < 10 else "PROBLEMATIC",
+                      extra=extra_ht),
+        param_section(5, "MINOR GROOVE WIDTH", mn, "A",
+                      lambda p: "ACCURATE" if p < 10 else "PROBLEMATIC",
+                      extra=extra_mn),
+    ]
+
+    # Key Scientific Insights — each line guarded on its governing data
+    if ht['flagged_percentage'] is None or mn['flagged_percentage'] is None:
+        quality_line = "⚠️ Not assessable: twist or minor groove lacked a measured population"
+    elif ht['flagged_percentage'] < 10 and mn['flagged_percentage'] < 10:
+        quality_line = "✅ Excellent: overall DNA helical geometry (twist, minor groove)"
+    else:
+        quality_line = "⚠️ Variable: some geometric parameters accurate, others problematic"
+
+    if mg['flagged_percentage'] is None:
+        groove_line = "⚠️ Not assessable: major groove dimensions were not measured"
+    elif mg['flagged_percentage'] > 30:
+        groove_line = "⚠️ Problematic: major groove dimensions (protein recognition surface)"
+    else:
+        groove_line = "✅ Acceptable: major groove dimensions within range"
+
+    if bp['flagged_percentage'] is None or se['flagged_percentage'] is None:
+        critical_line = "⚠️ Not assessable: base-pair or stacking population was not measured"
+    elif bp['flagged_percentage'] > 90 and se['flagged_percentage'] > 70:
+        critical_line = "❌ Critical issues: missing base pairs, absence of base stacking"
+    else:
+        critical_line = "Structural parameter deviations detected"
+
+    if bp['flagged_percentage'] is None:
+        binding_line = "⚠️ Not assessable (base pairs not measured in any structure pair)"
+    elif bp['flagged_percentage'] > 80:
+        binding_line = "Severely compromised due to structural changes"
+    else:
+        binding_line = "Moderately affected due to structural changes"
+
+    if se['flagged_percentage'] is None:
+        stability_line = "⚠️ Not assessable (stacking not measured in any structure pair)"
+    elif se['flagged_percentage'] > 70:
+        stability_line = "Highly unstable DNA in predictions"
+    else:
+        stability_line = "Reduced stability in predictions"
+
+    mp = summary['key_findings']['most_problematic_param']
+    most_problematic = (mp.replace('_', ' ').title() if mp
+                        else "None identified (no parameter had a measurable population)")
+
     report = f"""🧬 BioStructBenchmark X3DNA-DSSR Dataset Analysis Summary
-{'='*80}
+{'=' * 80}
 
 📊 Dataset Overview:
-• {summary['dataset_info']['total_pairs']} structure pairs analyzed successfully ({format_percentage(summary['dataset_info']['success_rate'])}% success rate)
+• {total_pairs} structure pairs analyzed (of pairs with complete DSSR data)
 • Comprehensive protein-DNA binding interface analysis using 5 critical parameters
 • Analysis date: {summary['dataset_info']['analysis_date'][:19]}
 
 🚨 Critical Parameter Analysis:
 
-1. BASE PAIRS - {"UNIVERSAL PROBLEM" if summary['base_pairs']['flagged_percentage'] > 95 else "SIGNIFICANT ISSUE" if summary['base_pairs']['flagged_percentage'] > 50 else "MINOR ISSUE"} ({format_percentage(summary['base_pairs']['flagged_percentage'])}% flagged)
-   • Experimental: {format_number(summary['base_pairs']['experimental_mean'])} ± {format_number(summary['base_pairs']['experimental_std'])} base pairs (range: {format_range(summary['base_pairs']['experimental_range'])})
-   • Predicted:    {format_number(summary['base_pairs']['predicted_mean'])} ± {format_number(summary['base_pairs']['predicted_std'])} base pairs (range: {format_range(summary['base_pairs']['predicted_range'])})
-   • Average loss: {format_number(summary['base_pairs']['difference_mean'])} ± {format_number(summary['base_pairs']['difference_std'])} base pairs
-
-2. STACKING ENERGY - {"SEVERE ISSUE" if summary['stacking_energy']['flagged_percentage'] > 70 else "SIGNIFICANT ISSUE" if summary['stacking_energy']['flagged_percentage'] > 30 else "MINOR ISSUE"} ({format_percentage(summary['stacking_energy']['flagged_percentage'])}% flagged)
-   • Experimental: {format_number(summary['stacking_energy']['experimental_mean'])} ± {format_number(summary['stacking_energy']['experimental_std'])} kcal/mol
-   • Predicted:    {format_number(summary['stacking_energy']['predicted_mean'])} ± {format_number(summary['stacking_energy']['predicted_std'])} kcal/mol
-   • Issue: {summary['key_findings']['predicted_no_stacking']}/{summary['dataset_info']['total_pairs']} predicted structures lack stacking interactions
-
-3. MAJOR GROOVE WIDTH - {"SIGNIFICANT DEVIATION" if summary['major_groove']['flagged_percentage'] > 30 else "MINOR DEVIATION"} ({format_percentage(summary['major_groove']['flagged_percentage'])}% flagged)
-   • Experimental: {format_number(summary['major_groove']['experimental_mean'])} ± {format_number(summary['major_groove']['experimental_std'])} Å
-   • Predicted:    {format_number(summary['major_groove']['predicted_mean'])} ± {format_number(summary['major_groove']['predicted_std'])} Å
-   • {"Wider" if summary['major_groove']['difference_mean'] > 0 else "Narrower"} grooves in predictions (Δ{'+' if summary['major_groove']['difference_mean'] >= 0 else ''}{format_number(abs(summary['major_groove']['difference_mean']))} Å)
-
-4. HELICAL TWIST - {"ACCURATE" if summary['helical_twist']['flagged_percentage'] < 10 else "PROBLEMATIC"} ({format_percentage(summary['helical_twist']['flagged_percentage'])}% flagged)
-   • Experimental: {format_number(summary['helical_twist']['experimental_mean'])} ± {format_number(summary['helical_twist']['experimental_std'])}°
-   • Predicted:    {format_number(summary['helical_twist']['predicted_mean'])} ± {format_number(summary['helical_twist']['predicted_std'])}°
-   • {"✅ Correct B-form DNA geometry" if summary['helical_twist']['flagged_percentage'] < 10 else "⚠️ Geometric deviations detected"}
-
-5. MINOR GROOVE WIDTH - {"ACCURATE" if summary['minor_groove']['flagged_percentage'] < 10 else "PROBLEMATIC"} ({format_percentage(summary['minor_groove']['flagged_percentage'])}% flagged)
-   • Experimental: {format_number(summary['minor_groove']['experimental_mean'])} ± {format_number(summary['minor_groove']['experimental_std'])} Å
-   • Predicted:    {format_number(summary['minor_groove']['predicted_mean'])} ± {format_number(summary['minor_groove']['predicted_std'])} Å
-   • {"✅ Within acceptable range" if summary['minor_groove']['flagged_percentage'] < 10 else "⚠️ Deviations detected"}
+{chr(10).join(sections)}
 
 🎯 Overall Assessment:
-• Average flagged parameters per structure: {format_number(summary['overall_assessment']['avg_flagged_per_structure'])}/5
-• Structures with 0 flagged parameters: {summary['overall_assessment']['structures_0_flagged']}/{summary['dataset_info']['total_pairs']}
-• Structures with 1-2 flagged parameters: {summary['overall_assessment']['structures_1_2_flagged']}/{summary['dataset_info']['total_pairs']}
-• Structures with 3+ flagged parameters: {summary['overall_assessment']['structures_3plus_flagged']}/{summary['dataset_info']['total_pairs']}
+• Average flagged parameters per structure: {fmt(summary['overall_assessment']['avg_flagged_per_structure'])}/5
+• Structures with 0 flagged parameters: {summary['overall_assessment']['structures_0_flagged']}/{total_pairs}
+• Structures with 1-2 flagged parameters: {summary['overall_assessment']['structures_1_2_flagged']}/{total_pairs}
+• Structures with 3+ flagged parameters: {summary['overall_assessment']['structures_3plus_flagged']}/{total_pairs}
 
 🔬 Key Scientific Insights:
 
 Computational Prediction Quality:
-{"✅ Excellent: Overall DNA helical geometry (twist, minor groove)" if summary['helical_twist']['flagged_percentage'] < 10 and summary['minor_groove']['flagged_percentage'] < 10 else "⚠️ Variable: Some geometric parameters accurate, others problematic"}
-{"⚠️ Problematic: Major groove dimensions (protein recognition surface)" if summary['major_groove']['flagged_percentage'] > 30 else "✅ Acceptable: Major groove dimensions within range"}
-❌ Critical Issues: {"Missing base pairs, complete absence of base stacking" if summary['base_pairs']['flagged_percentage'] > 90 and summary['stacking_energy']['flagged_percentage'] > 70 else "Structural parameter deviations detected"}
+{quality_line}
+{groove_line}
+{critical_line}
 
 🧬 Biological Implications:
-1. Protein-DNA Binding: {"Severely compromised" if summary['base_pairs']['flagged_percentage'] > 80 else "Moderately affected"} due to structural changes
-2. Structural Stability: {"Highly unstable DNA" if summary['stacking_energy']['flagged_percentage'] > 70 else "Reduced stability"} in predictions
+1. Protein-DNA Binding: {binding_line}
+2. Structural Stability: {stability_line}
 3. Research Applications: Experimental structures {"remain essential" if summary['overall_assessment']['structures_0_flagged'] == 0 else "still preferred"} for accurate analysis
 
-📈 Most Problematic Parameter: {summary['key_findings']['most_problematic_param'].replace('_', ' ').title()}
+📈 Most Problematic Parameter: {most_problematic}
 
-{'='*80}
+{'=' * 80}
 Generated by BioStructBenchmark X3DNA-DSSR Integration
 Critical Parameters for Protein-DNA Binding Interface Analysis
-{'='*80}
+{'=' * 80}
 """
-    
-    return report
 
+    return report
 
 def analyze_protein_dna_complexes(experimental_pdbs: List[Union[str, Path]], 
                                  predicted_pdbs: List[Union[str, Path]],
