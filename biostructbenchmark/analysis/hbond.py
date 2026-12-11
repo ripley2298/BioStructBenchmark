@@ -118,9 +118,14 @@ class HBondStatistics:
     total_common: int
     total_experimental_only: int
     total_predicted_only: int
-    conservation_rate: float  # fraction of experimental bonds preserved
-    prediction_accuracy: float  # fraction of predicted bonds that are correct
-    mean_distance_difference: float  # for common bonds
+    conservation_rate: Optional[float]  # fraction of experimental bonds
+    # preserved; None when no experimental bonds (an empty population has
+    # no conservation rate — 0.0 there reads as 'nothing conserved')
+    prediction_accuracy: Optional[float]  # fraction of predicted bonds that
+    # are correct; None when no predicted bonds
+    mean_distance_difference: Optional[float]  # for common bonds; None when
+    # there are no common bonds (never 0.0 — a fabricated zero reads as
+    # 'mean bias zero over an empty set')
     protein_to_dna_bonds: Dict[str, int]  # experimental vs predicted counts
     dna_to_protein_bonds: Dict[str, int]  # experimental vs predicted counts
 
@@ -629,13 +634,15 @@ class HBondAnalyzer:
         total_exp_only = len(comparison.experimental_only)
         total_pred_only = len(comparison.predicted_only)
         
-        # Calculate conservation rate and prediction accuracy
-        conservation_rate = total_common / total_exp if total_exp > 0 else 0.0
-        prediction_accuracy = total_common / total_pred if total_pred > 0 else 0.0
-        
-        # Calculate mean distance difference for common bonds
+        # Calculate conservation rate and prediction accuracy (None when
+        # the population is empty — an undefined rate is not 0.0)
+        conservation_rate = (total_common / total_exp) if total_exp > 0 else None
+        prediction_accuracy = (total_common / total_pred) if total_pred > 0 else None
+
+        # Calculate mean distance difference for common bonds (None when
+        # there are no common bonds)
         distance_diffs = list(comparison.bond_distance_differences.values())
-        mean_distance_diff = np.mean(distance_diffs) if distance_diffs else 0.0
+        mean_distance_diff = float(np.mean(distance_diffs)) if distance_diffs else None
         
         # Count directional bonds
         protein_to_dna_exp = sum(1 for hb in comparison.experimental_bonds 

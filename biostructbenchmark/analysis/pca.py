@@ -167,18 +167,36 @@ class PCAAnalyzer:
         # Prepare feature matrix
         structure_ids = list(self.structure_data.keys())
         feature_names = list(next(iter(self.structure_data.values()))['features'].keys())
+        if not feature_names:
+            raise ValueError(
+                "no features extracted from any structure "
+                "(structure comparisons with no residue data refuse PCA)")
         
-        # Create feature matrix
+        # Create feature matrix. A structure missing a feature everyone
+        # else has is a refused input, not a 0.0-filled row: the planted
+        # zero would be standardized like a measurement and shift every
+        # component.
         feature_matrix = []
         for struct_id in structure_ids:
             features = self.structure_data[struct_id]['features']
-            feature_vector = [features.get(fname, 0.0) for fname in feature_names]
-            feature_matrix.append(feature_vector)
-        
+            missing = [name for name in feature_names if name not in features]
+            if missing:
+                raise ValueError(
+                    f"structure {struct_id!r} is missing features "
+                    f"{missing} present in others; refusing to zero-fill "
+                    f"the feature matrix")
+            feature_matrix.append([features[name] for name in feature_names])
+
         feature_matrix = np.array(feature_matrix)
-        
-        # Handle missing values
-        feature_matrix = np.nan_to_num(feature_matrix, nan=0.0)
+
+        # Handle non-finite values, named, not silently dropped
+        if not np.isfinite(feature_matrix).all():
+            bad = np.argwhere(~np.isfinite(feature_matrix))
+            i, j = bad[0]
+            raise ValueError(
+                f"structure {structure_ids[i]!r} has non-finite feature "
+                f"{feature_names[j]!r}; a non-finite value cannot stand in "
+                f"a PCA feature matrix")
         
         # Standardize features
         scaled_features = self.scaler.fit_transform(feature_matrix)

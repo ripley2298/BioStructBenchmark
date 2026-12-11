@@ -381,9 +381,12 @@ def run_hydrogen_bond_analysis(exp_path: Path, pred_path: Path,
             - common_bonds: H-bonds present in both structures (shared/conserved)
             - experimental_only_bonds: H-bonds present only in experimental (missing from prediction)
             - predicted_only_bonds: H-bonds present only in predicted (false positives)
-            - prediction_accuracy: Fraction of predicted bonds that are correct (0-1)
-            - conservation_rate: Fraction of experimental bonds preserved in prediction (0-1)
-            - mean_distance_difference: Average distance difference for common bonds (Å)
+            - prediction_accuracy: Fraction of predicted bonds that are correct
+              (0-1; None when the predicted structure produced no bonds)
+            - conservation_rate: Fraction of experimental bonds preserved in
+              prediction (0-1; None when the experimental structure has none)
+            - mean_distance_difference: Average distance difference for common
+              bonds (Å; None when there are no common bonds)
             - critical_interactions_conserved: Conserved critical DNA-binding interactions
             - critical_interactions_total: Total critical interactions analyzed
             - critical_interactions_meets_requirement: Whether ≥3 conserved (verification)

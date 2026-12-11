@@ -26,6 +26,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
+import pandas as pd
 import pytest
 
 try:
@@ -1257,3 +1258,95 @@ class TestTierExport:
         assert 'none' in rows['B'], (
             f"chain B without a correspondence must export 'none', not "
             f"an empty field: {rows['B']}")
+
+
+class TestUndefinedPopulations:
+    """Residuals 2026-12-11 (F12 class): an empty or single-point
+    population is undefined, never 0.0."""
+
+    def test_hbond_statistics_none_on_empty(self):
+        """No experimental or predicted bonds: every rate is None, not a
+        fabricated 0.0 that reads as 'nothing conserved'/'mean bias zero'."""
+        from biostructbenchmark.analysis.hbond import HBondAnalyzer
+        analyzer = HBondAnalyzer()
+        comparison = analyzer.compare_hydrogen_bonds([], [])
+        stats = analyzer.calculate_statistics(comparison)
+        assert stats.mean_distance_difference is None, \
+            "empty common population must be None, not 0.0"
+        # An experimental population, no predicted bonds: accuracy is
+        # undefined while conservation (0/0 of nothing) is too.
+        exp = make_bond('A:SER:4:OG', 'B:DG:15:O6', 'A:SER:4', 'B:DG:15', 2.8)
+        comparison2 = analyzer.compare_hydrogen_bonds([exp], [])
+        stats2 = analyzer.calculate_statistics(comparison2)
+        assert stats2.prediction_accuracy is None, \
+            "empty predicted population: accuracy undefined, not 0.0"
+        assert stats2.conservation_rate == pytest.approx(0.0), \
+            "0 conserved of 1 experimental bond is a measured zero, not None"
+
+    def test_mutation_neighbors_none_when_absent(self):
+        """A mutation whose ±2 neighbors have no RMSD carries neighbor_rmsd
+        None — the pre-fix 0.0 read as a perfect neighborhood. Unscored
+        mutations stay None on every field."""
+        from biostructbenchmark.analysis.mutations import (
+            MutationAnalyzer, Mutation)
+        from biostructbenchmark.core.alignment import ResidueRMSD
+        analyzer = MutationAnalyzer()
+        mut = Mutation(chain_id='A', position=100, wild_type='ARG',
+                       mutant='ALA', local_rmsd=1.0, neighbor_rmsd=None,
+                       impact_score=None, mutation_type='conservative')
+        # The RMSD map only knows position 100; ±2 are unmapped
+        rmsds = [ResidueRMSD('A:100', 'ARG', 'A', 100, 1.0, 5, 'protein')]
+        summary = analyzer.analyze_mutation_impact([mut], rmsds)
+        assert mut.neighbor_rmsd is None, \
+            "unmapped neighbors must leave neighbor_rmsd None, not 0.0"
+        assert summary['avg_impact'] == pytest.approx(1.0)
+
+    def test_mutation_impact_none_on_empty_population(self):
+        from biostructbenchmark.analysis.mutations import MutationAnalyzer
+        summary = MutationAnalyzer().analyze_mutation_impact([], [])
+        assert summary['avg_impact'] is None and summary.get('max_impact') is None, \
+            f"empty impact population read as numbers: {summary}"
+
+    def test_dssr_single_point_std_is_none(self):
+        """A one-point population has no std; the pre-fix 0.0 read as 'no
+        spread measured'."""
+        from biostructbenchmark.analysis.dssr import DSSRAnalyzer, DSSRParameters
+        # Build without the constructor: it probes the x3dna-dssr
+        # executable, which is not part of this test's contract. The
+        # statistics function touches no external tool.
+        analyzer = DSSRAnalyzer.__new__(DSSRAnalyzer)
+        analyzer.dssr_command = 'unused-for-this-function'
+        exp = DSSRParameters(structure_name='e', structure_type='Experimental',
+                             base_pairs=12, helical_twist=36.2,
+                             major_groove_width=16.0, minor_groove_width=12.0,
+                             stacking_energy=-9.0)
+        pred = DSSRParameters(structure_name='p', structure_type='Predicted',
+                              base_pairs=12, helical_twist=36.4,
+                              major_groove_width=16.2, minor_groove_width=12.1,
+                              stacking_energy=-9.1)
+        df = pd.DataFrame([exp.to_dict(), pred.to_dict()])
+        stats = analyzer._calculate_summary_statistics(df)
+        # one value per column per side: std is undefined for both
+        twist = stats['Twist(°)']
+        assert twist['experimental_std'] is None and twist['predicted_std'] is None, \
+            f"single-point stds present as numbers: {twist}"
+
+    def test_pca_refuses_missing_feature(self):
+        """Zero-filling a missing feature planted a fake measurement into a
+        PCA row; the input is refused by name instead."""
+        from biostructbenchmark.analysis.pca import PCAAnalyzer
+        from biostructbenchmark.core.alignment import ResidueRMSD
+
+        def make(units):
+            return [ResidueRMSD(f'A:{i}', 'ALA', 'A', i, 1.0 + 0.1 * i, 5,
+                                'protein')
+                    for i in range(1, units + 1)]
+
+        analyzer = PCAAnalyzer()
+        for sid in ('s1', 's2', 's3'):
+            analyzer.add_structure_comparison(sid, make(4))
+        analyzer.add_structure_comparison('s4', make(4))
+        # s4 is missing a feature the others report
+        analyzer.structure_data['s4']['features'].pop('skewness')
+        with pytest.raises(ValueError, match="missing features .*skewness"):
+            analyzer.perform_structure_pca()

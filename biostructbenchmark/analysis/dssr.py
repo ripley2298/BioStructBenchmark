@@ -384,9 +384,11 @@ class DSSRAnalyzer:
             
             if len(exp_values) > 0 and len(pred_values) > 0:
                 exp_mean = np.mean(exp_values)
-                exp_std = np.std(exp_values, ddof=1) if len(exp_values) > 1 else 0.0
+                # A one-population std is undefined (ddof=1 divides by 0);
+                # it is not 0.0, which would read as 'no spread measured'
+                exp_std = float(np.std(exp_values, ddof=1)) if len(exp_values) > 1 else None
                 pred_mean = np.mean(pred_values)
-                pred_std = np.std(pred_values, ddof=1) if len(pred_values) > 1 else 0.0
+                pred_std = float(np.std(pred_values, ddof=1)) if len(pred_values) > 1 else None
                 difference = pred_mean - exp_mean
                 
                 # Check for significant deviations
@@ -419,7 +421,11 @@ class DSSRAnalyzer:
     def _print_comparison_report(self, stats: Dict) -> None:
         """Print formatted comparison report to console"""
         def format_value_for_param(value, param):
-            """Format values appropriately based on parameter type"""
+            """Format values appropriately based on parameter type.
+            None (undefined — empty or single-point population) is not a
+            number and never formats as one."""
+            if value is None:
+                return 'n/a'
             if 'Pairs' in param:
                 return f"{value:.0f}"  # Integer for base pairs
             elif 'Twist' in param:
