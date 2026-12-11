@@ -4,7 +4,6 @@ Tests basic functionality that actually exists in the current implementation.
 """
 
 import pytest
-import numpy as np
 from pathlib import Path
 import tempfile
 import os
@@ -73,15 +72,13 @@ class TestAlignmentBasic:
         if not pdb_path.exists():
             pytest.skip("Test data not found")
         
-        # Test self-comparison (should have low RMSD)
-        try:
-            # Load the structure first
-            structure = get_structure(pdb_path)
-            result = compare_structures(structure, structure)
-            assert hasattr(result, 'overall_rmsd'), "Should return result with overall_rmsd"
-            assert result.overall_rmsd < 1.0, "Self-comparison should have low RMSD"
-        except Exception as e:
-            pytest.skip(f"compare_structures failed: {e}")
+        # Test self-comparison (should have low RMSD). A failure here is a
+        # failure, not a skip (F11): the operation under test must never be
+        # wrapped in pytest.skip.
+        structure = get_structure(pdb_path)
+        result = compare_structures(structure, structure)
+        assert result.overall_rmsd < 1.0, \
+            f"self-comparison RMSD {result.overall_rmsd} should be near zero"
 
 
 if __name__ == "__main__":
