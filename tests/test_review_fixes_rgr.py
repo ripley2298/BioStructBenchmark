@@ -20,12 +20,14 @@ F12 (zero-on-undefined), F14 (RMSD estimators), F15 (insertion codes),
 F17 (dead code / substring match / silent method fallback).
 """
 import argparse
+import json
 import math
 import warnings
 from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
+import pandas as pd
 import pytest
 
 try:
@@ -670,12 +672,48 @@ class TestDSSRFixes:
         assert dssr_analyzer._extract_base_pairs(wc) == 2
 
     def test_stacking_distinguishes_missing_from_absent(self, dssr_analyzer):
-        """F5/F12: no 'stacks' section -> None (missing); empty 'stacks'
-        -> 0.0 (measured absence); energies -> mean."""
-        assert dssr_analyzer._extract_stacking_energy({}) is None
-        assert dssr_analyzer._extract_stacking_energy({'stacks': []}) == 0.0
+        """F5/F12 + round-3: no 'stacks' section -> (None, None); empty
+        'stacks' -> (0.0, 'measured', a measured absence); direct energies
+        -> (mean, 'measured')."""
+        assert dssr_analyzer._extract_stacking_energy({}) == (None, None)
+        assert dssr_analyzer._extract_stacking_energy({'stacks': []}) == (0.0, 'measured')
         data = {'stacks': [{'energy': -10.0}, {'energy': -8.0}]}
-        assert dssr_analyzer._extract_stacking_energy(data) == pytest.approx(-9.0)
+        value, provenance = dssr_analyzer._extract_stacking_energy(data)
+        assert value == pytest.approx(-9.0)
+        assert provenance == 'measured'
+
+    def test_stacking_estimates_carry_their_provenance(self, dssr_analyzer):
+        """Round-3 residual: an estimate must be nameable in the output.
+        Overlap-derived, composition-derived, mixed, and measured+estimate
+        means each report what fed them."""
+        overlap, prov = dssr_analyzer._extract_stacking_energy(
+            {'stacks': [{'overlap_area': 20.0}]})
+        assert overlap == pytest.approx(-10.0)
+        assert prov == 'overlap-estimate'
+
+        comp, prov = dssr_analyzer._extract_stacking_energy(
+            {'stacks': [{'num_nts': 2, 'nts_short': 'GG'}]})
+        assert comp == pytest.approx(-12.0)
+        assert prov == 'composition-estimate'
+
+        mixed_value, prov = dssr_analyzer._extract_stacking_energy(
+            {'stacks': [{'energy': -10.0}, {'overlap_area': 20.0}]})
+        assert mixed_value == pytest.approx(-10.0)
+        assert prov == 'measured/overlap-estimate'
+
+    def test_stacking_provenance_reaches_the_export(self, dssr_analyzer):
+        """The compare DataFrame carries a provenance column beside the
+        energy, so an estimate is never indistinguishable from a
+        measurement in the CSV."""
+        from biostructbenchmark.analysis.dssr import DSSRParameters
+        p = DSSRParameters(structure_name='x', structure_type='Experimental',
+                           stacking_energy=-9.5,
+                           stacking_energy_provenance='composition-estimate')
+        row = p.to_dict()
+        assert row['StackingEnergyProvenance'] == 'composition-estimate'
+        absent = DSSRParameters(structure_name='y',
+                                structure_type='Predicted').to_dict()
+        assert absent['StackingEnergyProvenance'] == 'none'
 
     def test_dataset_summary_none_safe(self, tmp_path):
         """F5 end-to-end: a dataset where only base pairs were measured
@@ -1183,3 +1221,265 @@ class TestCriticalInteractionExport:
         HBondAnalyzer()._export_critical_interactions([ci], self._verification(), out)
         data_row = [ln for ln in out.read_text().splitlines() if ln.startswith('B:LYS:42')]
         assert data_row and 'N/A' in data_row[0]
+
+
+# ----------------------------------------------------------------------
+# Residuals 2026-12-11 — tier labels must reach the outputs (F6/F12)
+# ----------------------------------------------------------------------
+
+class TestTierExport:
+
+    def _comparison(self, analyzer):
+        exp = make_bond('A:ARG:10:NZ', 'B:DG:5:O6', 'A:ARG:10', 'B:DG:5', 2.8)
+        loose = make_bond('A:ARG:12:NZ', 'B:DG:7:O6', 'A:ARG:12', 'B:DG:7', 3.0)
+        return analyzer.compare_hydrogen_bonds_with_correspondence(
+            [exp], [loose], {}, tolerance=0.5)
+
+    def test_details_csv_carries_match_tier(self, tmp_path):
+        """Every 'common' row of the details CSV names the tier that made
+        the match; the docstring claimed this and the code did not do it."""
+        analyzer = HBondAnalyzer()
+        comparison = self._comparison(analyzer)
+        out = tmp_path / 'hbond_details.csv'
+        analyzer._export_hbond_details(comparison, out)
+        text = out.read_text()
+        header = text.splitlines()[0]
+        assert 'match_tier' in header, f"tier column missing: {header}"
+        rows = [ln for ln in text.splitlines()[1:] if 'common' in ln]
+        assert rows, "no common-bond rows exported"
+        for row in rows:
+            assert any(t in row for t in ('correspondence',
+                                          'type_and_atom',
+                                          'same_residues', 'exact')), \
+                f"common row without a tier: {row}"
+        assert any('type_and_atom' in ln for ln in rows), (
+            "the loose-tier bond matched on identity, its row must say so")
+
+    def test_unlabeled_common_bond_is_refused(self, tmp_path):
+        """A (exp, pred) pair in common_bonds without a tier is a code
+        bug, not silent output: export refuses."""
+        analyzer = HBondAnalyzer()
+        comparison = self._comparison(analyzer)
+        # Plant an unlabeled pair as an honest bug would
+        exp = make_bond('A:SER:4:OG', 'B:DG:15:O6', 'A:SER:4', 'B:DG:15', 2.8)
+        pred = make_bond('A:SER:4:OG', 'B:DG:15:O6', 'A:SER:4', 'B:DG:15', 2.9)
+        comparison.common_bonds.append((exp, pred))
+        with pytest.raises(ValueError, match="match_tier"):
+            analyzer._export_hbond_details(comparison, tmp_path / 'x.csv')
+
+    def test_chain_csv_carries_correspondence_tier(self, tmp_path):
+        """The per-chain CSV names how each chain's correspondence was
+        established, from the result's tiers."""
+        from biostructbenchmark.core.alignment import (
+            ChainRMSD, AlignmentResult, export_comprehensive_alignment_report)
+        chains = [ChainRMSD('A', 1.0, 10, 12, 'protein', 'direct'),
+                  ChainRMSD('B', 2.0, 20, 24, 'dna', None)]
+        result = AlignmentResult(
+            overall_rmsd=1.5,
+            residue_rmsds=[],
+            chain_rmsds=chains,
+            transformation_matrix=np.eye(4),
+            rotation_matrix=np.eye(3),
+            translation_vector=np.zeros(3),
+            aligned_atom_count=30,
+            reference_frame='global_alignment',
+            aligned_predicted_structure=None,
+            reference_structure=None,
+            correspondence_tiers={'A': 'direct'})
+        out = tmp_path / 'report'
+        export_comprehensive_alignment_report(result, out, 'test')
+        text = (out / 'test_per_chain_rmsd.csv').read_text()
+        assert 'correspondence_tier' in text, "tier column missing from chain CSV"
+        rows = {ln.split(',')[0]: ln for ln in text.splitlines()[1:]}
+        assert 'direct' in rows['A'], f"chain A tier label missing: {rows['A']}"
+        assert 'none' in rows['B'], (
+            f"chain B without a correspondence must export 'none', not "
+            f"an empty field: {rows['B']}")
+
+
+class TestUndefinedPopulations:
+    """Residuals 2026-12-11 (F12 class): an empty or single-point
+    population is undefined, never 0.0."""
+
+    def test_hbond_statistics_none_on_empty(self):
+        """No experimental or predicted bonds: every rate is None, not a
+        fabricated 0.0 that reads as 'nothing conserved'/'mean bias zero'."""
+        from biostructbenchmark.analysis.hbond import HBondAnalyzer
+        analyzer = HBondAnalyzer()
+        comparison = analyzer.compare_hydrogen_bonds([], [])
+        stats = analyzer.calculate_statistics(comparison)
+        assert stats.mean_distance_difference is None, \
+            "empty common population must be None, not 0.0"
+        # An experimental population, no predicted bonds: accuracy is
+        # undefined while conservation (0/0 of nothing) is too.
+        exp = make_bond('A:SER:4:OG', 'B:DG:15:O6', 'A:SER:4', 'B:DG:15', 2.8)
+        comparison2 = analyzer.compare_hydrogen_bonds([exp], [])
+        stats2 = analyzer.calculate_statistics(comparison2)
+        assert stats2.prediction_accuracy is None, \
+            "empty predicted population: accuracy undefined, not 0.0"
+        assert stats2.conservation_rate == pytest.approx(0.0), \
+            "0 conserved of 1 experimental bond is a measured zero, not None"
+
+    def test_mutation_neighbors_none_when_absent(self):
+        """A mutation whose ±2 neighbors have no RMSD carries neighbor_rmsd
+        None — the pre-fix 0.0 read as a perfect neighborhood. Unscored
+        mutations stay None on every field."""
+        from biostructbenchmark.analysis.mutations import (
+            MutationAnalyzer, Mutation)
+        from biostructbenchmark.core.alignment import ResidueRMSD
+        analyzer = MutationAnalyzer()
+        mut = Mutation(chain_id='A', position=100, wild_type='ARG',
+                       mutant='ALA', local_rmsd=1.0, neighbor_rmsd=None,
+                       impact_score=None, mutation_type='conservative')
+        # The RMSD map only knows position 100; ±2 are unmapped
+        rmsds = [ResidueRMSD('A:100', 'ARG', 'A', 100, 1.0, 5, 'protein')]
+        summary = analyzer.analyze_mutation_impact([mut], rmsds)
+        assert mut.neighbor_rmsd is None, \
+            "unmapped neighbors must leave neighbor_rmsd None, not 0.0"
+        assert summary['avg_impact'] == pytest.approx(1.0)
+
+    def test_mutation_impact_none_on_empty_population(self):
+        from biostructbenchmark.analysis.mutations import MutationAnalyzer
+        summary = MutationAnalyzer().analyze_mutation_impact([], [])
+        assert summary['avg_impact'] is None and summary.get('max_impact') is None, \
+            f"empty impact population read as numbers: {summary}"
+
+    def test_dssr_single_point_std_is_none(self):
+        """A one-point population has no std; the pre-fix 0.0 read as 'no
+        spread measured'."""
+        from biostructbenchmark.analysis.dssr import DSSRAnalyzer, DSSRParameters
+        # Build without the constructor: it probes the x3dna-dssr
+        # executable, which is not part of this test's contract. The
+        # statistics function touches no external tool.
+        analyzer = DSSRAnalyzer.__new__(DSSRAnalyzer)
+        analyzer.dssr_command = 'unused-for-this-function'
+        exp = DSSRParameters(structure_name='e', structure_type='Experimental',
+                             base_pairs=12, helical_twist=36.2,
+                             major_groove_width=16.0, minor_groove_width=12.0,
+                             stacking_energy=-9.0)
+        pred = DSSRParameters(structure_name='p', structure_type='Predicted',
+                              base_pairs=12, helical_twist=36.4,
+                              major_groove_width=16.2, minor_groove_width=12.1,
+                              stacking_energy=-9.1)
+        df = pd.DataFrame([exp.to_dict(), pred.to_dict()])
+        stats = analyzer._calculate_summary_statistics(df)
+        # one value per column per side: std is undefined for both
+        twist = stats['Twist(°)']
+        assert twist['experimental_std'] is None and twist['predicted_std'] is None, \
+            f"single-point stds present as numbers: {twist}"
+
+    def test_pca_refuses_missing_feature(self):
+        """Zero-filling a missing feature planted a fake measurement into a
+        PCA row; the input is refused by name instead."""
+        from biostructbenchmark.analysis.pca import PCAAnalyzer
+        from biostructbenchmark.core.alignment import ResidueRMSD
+
+        def make(units):
+            return [ResidueRMSD(f'A:{i}', 'ALA', 'A', i, 1.0 + 0.1 * i, 5,
+                                'protein')
+                    for i in range(1, units + 1)]
+
+        analyzer = PCAAnalyzer()
+        for sid in ('s1', 's2', 's3'):
+            analyzer.add_structure_comparison(sid, make(4))
+        analyzer.add_structure_comparison('s4', make(4))
+        # s4 is missing a feature the others report
+        analyzer.structure_data['s4']['features'].pop('skewness')
+        with pytest.raises(ValueError, match="missing features .*skewness"):
+            analyzer.perform_structure_pca()
+
+
+class TestQualityScaleSingleSource:
+    """Residuals 2026-12-11 (F18): three unlabeled quality scales
+    (README 2/3.5/5 vs positioning 3/5/8 vs accuracy 2/3/4.5). Two named
+    constants are now the only definition, and the CLI interpreters and
+    the production-output script read them."""
+
+    def test_interpreters_use_the_named_constants(self):
+        from biostructbenchmark import cli
+        for interp, scale in ((cli.interpret_dna_positioning,
+                               cli.RMSD_SCALE_POSITIONING),
+                              (cli.interpret_dna_accuracy,
+                               cli.RMSD_SCALE_ACCURACY)):
+            good, moderate, poor = scale
+            label = interp(good - 0.01)
+            assert label.startswith('Excellent'), (interp, scale, label)
+            label = interp(moderate - 0.01)
+            assert label.startswith(('Good', 'Moderate')), (scale, label)
+            assert interp(poor - 0.01).startswith(('Good', 'Moderate'))
+
+    def test_production_script_bands_come_from_the_constants(self):
+        """The production-output bands are derived from
+        RMSD_SCALE_ACCURACY, so a drift between the two is a test failure
+        instead of a third scale."""
+        import production_output_tests as pot
+        from biostructbenchmark.cli import RMSD_SCALE_ACCURACY
+        bounds = [b for b, _ in pot.RMSD_QUALITY_BANDS]
+        assert bounds == list(RMSD_SCALE_ACCURACY), \
+            f"production bands {bounds} diverged from the named scale"
+
+
+def _summary_row_for(rmsd, backbone_rmsd, tmp_path):
+    """Run create_residue_analysis over one synthetic record (its plots
+    go to tmp_path; only the summary CSV here is of interest)."""
+    from types import SimpleNamespace
+    from biostructbenchmark.visualization.residue_plots import \
+        create_residue_analysis
+    rec = SimpleNamespace(residue_id='A:1', chain_id='A', position=1,
+                          rmsd=rmsd, backbone_rmsd=backbone_rmsd,
+                          molecule_type='protein', residue_type='ALA')
+    create_residue_analysis([rec], tmp_path)
+    return (tmp_path / 'residue_summary.csv').read_text().splitlines()[1]
+
+
+class TestGenuineZeroIsZero:
+    """Residuals 2026-12-11 (F18 class, last site): a genuine 0.0 RMSD
+    exports as 0.000, not 'N/A' — only None means undefined."""
+
+    def test_backbone_zero_exports_as_zero(self, tmp_path):
+        row = _summary_row_for(rmsd=1.2, backbone_rmsd=0.0, tmp_path=tmp_path)
+        assert '0.000' in row, f"genuine 0.0 backbone RMSD printed as N/A: {row}"
+        assert 'N/A' not in row
+
+    def test_backbone_none_exports_as_na(self, tmp_path):
+        row = _summary_row_for(rmsd=1.2, backbone_rmsd=None, tmp_path=tmp_path)
+        assert 'N/A' in row
+
+
+class TestAnalysisFailureLedger:
+    """Round-3 item 2: a requested analysis that fails is named in the
+    pair's results, accounted in the final summary, and persisted in the
+    batch report — never absorbed silently into a 'Processed' pair."""
+
+    def test_run_analyses_ledgers_requested_failures(self, tmp_path):
+        """Two requested analyses over paths that cannot load: both are
+        recorded as failures; both carry full provenance keys."""
+        import argparse
+        from unittest.mock import patch
+        from io import StringIO
+        from types import SimpleNamespace
+        from biostructbenchmark.__main__ import run_analyses
+        args = SimpleNamespace(verbose=False, quiet=True)
+        flags = {'rmsd': False, 'multi_frame': False, 'curves': False,
+                 'bfactor': True, 'consensus': False, 'mutations': False,
+                 'hbond': True, 'dssr': False, 'visualize': False}
+        with patch('sys.stdout', new_callable=StringIO):
+            results = run_analyses(
+                Path('/nonexistent/pair_exp.pdb'),
+                Path('/nonexistent/pair_pred.pdb'), tmp_path, flags, args)
+        assert results['analyses_requested'] == ['bfactor', 'hbond']
+        assert sorted(results['analysis_failures']) == ['bfactor', 'hbond']
+
+    def test_full_pair_failure_accounted_not_absorbed(self, tmp_path):
+        """The batch report reads the ledger: a pair whose every requested
+        analysis failed shows up per-analysis, not as a clean success."""
+        from biostructbenchmark.__main__ import generate_batch_report
+        all_results = [{'pair': 'p1', 'results': {
+            'analyses_requested': ['hbond'],
+            'analysis_failures': ['hbond'],
+            'hbond': None}}]
+        generate_batch_report(all_results, [], tmp_path)
+        report = json.loads((tmp_path / 'batch_analysis_report.json').read_text())
+        ledger = report['summary']['analysis_failures']['hbond']
+        assert ledger == {'failed_pairs': 1, 'requested_pairs': 1}, \
+            f"batch report does not account the failed analysis: {ledger}"

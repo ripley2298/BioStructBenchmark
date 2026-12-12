@@ -86,10 +86,29 @@ def main():
                 failed_pairs.append(pair_name)
                 continue
         
+        # Optional-analysis failure accounting: a pair reads 'Processed'
+        # even when every requested analysis inside it failed (each run_*
+        # handler catches its own exception and returns None, printing one
+        # line). The ledger keys from run_analyses make that visible —
+        # named, counted, persisted — instead of silent.
+        analysis_failures = {}
+        analysis_requests = {}
+        for entry in all_results:
+            pair_results = entry.get('results') or {}
+            for name in pair_results.get('analyses_requested') or []:
+                analysis_requests[name] = analysis_requests.get(name, 0) + 1
+            for name in pair_results.get('analysis_failures') or []:
+                analysis_failures[name] = analysis_failures.get(name, 0) + 1
+        # A pair where every requested analysis failed produced nothing
+        # of what was asked for.
+        pairs_all_failed = sum(
+            1 for entry in all_results
+            if entry.get('results', {}).get('analysis_failures'))
+
         # Generate summary report if multiple pairs
         if len(structure_pairs) > 1:
             generate_batch_report(all_results, failed_pairs, args.output)
-        
+
         # Final summary
         if not args.quiet:
             print("\n" + "=" * 70)
@@ -97,9 +116,20 @@ def main():
             print(f"Processed: {len(all_results)}/{len(structure_pairs)} pairs")
             if failed_pairs:
                 print(f"Failed: {', '.join(failed_pairs)}")
+            if analysis_failures:
+                print("Requested analyses that failed (pairs failed / pairs requested):")
+                for name in sorted(analysis_failures):
+                    print(f"  {name}: {analysis_failures[name]}/{analysis_requests.get(name, 0)}")
             print(f"Results saved to: {args.output}")
             print("=" * 70)
-        
+
+        # Nothing was produced of what was asked for: a fully-failed run
+        # is a failure, not a 0 with a saved directory.
+        if all_results and pairs_all_failed == len(all_results) and (len(failed_pairs) + pairs_all_failed) == len(structure_pairs):
+            print("Error: every pair either failed processing or had all "
+                  "requested analyses fail; no results were produced",
+                  file=sys.stderr)
+            return 1
         return 0 if not failed_pairs else 1
         
     except KeyboardInterrupt:
@@ -112,70 +142,92 @@ def main():
         return 1
 
 
-def run_analyses(exp_path: Path, pred_path: Path, output_dir: Path, 
+def run_analyses(exp_path: Path, pred_path: Path, output_dir: Path,
                  flags: Dict[str, bool], args) -> Dict[str, Any]:
     """
     Run all requested analyses on a structure pair
-    
+
     Returns:
-        Dictionary of analysis results
+        Dictionary of analysis results, plus two ledger keys:
+        'analyses_requested' — every analysis a flag asked for, and
+        'analysis_failures' — the requested ones whose handler caught an
+        exception and returned None (each handler prints its own reason).
+        A requested analysis that failed is named here, not silently
+        absorbed into a 'Processed' pair (round-3 item 2); the batch
+        summary and the batch report read these keys.
     """
     results = {}
-    
+    requested = []
+
     # Multi-frame alignment (highest priority)
     if flags.get('multi_frame'):
+        requested.append('multi_frame')
         results['multi_frame'] = run_multi_frame_alignment(
             exp_path, pred_path, output_dir, args
         )
-    
+
     # Single-frame RMSD (if not doing multi-frame)
     elif flags.get('rmsd') and not flags.get('multi_frame'):
+        requested.append('rmsd')
         results['rmsd'] = run_basic_rmsd(
             exp_path, pred_path, output_dir, args
         )
-    
+
     # CURVES+ analysis
     if flags.get('curves'):
+        requested.append('curves')
         results['curves'] = run_curves_analysis(
             exp_path, pred_path, output_dir, args
         )
-    
+
     # B-factor analysis
     if flags.get('bfactor'):
+        requested.append('bfactor')
         results['bfactor'] = run_bfactor_analysis(
             exp_path, pred_path, output_dir, args
         )
-    
+
     # Consensus analysis (if applicable)
     if flags.get('consensus'):
+        requested.append('consensus')
         results['consensus'] = run_consensus_analysis(
             exp_path, pred_path, output_dir, args
         )
-    
+
     # Mutation analysis
     if flags.get('mutations'):
+        requested.append('mutations')
         results['mutations'] = run_mutation_analysis(
             exp_path, pred_path, output_dir, args
         )
-    
+
     # Hydrogen bond analysis
     if flags.get('hbond'):
+        requested.append('hbond')
         results['hbond'] = run_hydrogen_bond_analysis(
             exp_path, pred_path, output_dir, args
         )
-    
+
     # DSSR DNA structural analysis
     if flags.get('dssr'):
+        requested.append('dssr')
         results['dssr'] = run_dssr_analysis(
             exp_path, pred_path, output_dir, args
         )
-    
+
     # Visualization
     if flags.get('visualize'):
+        requested.append('visualization')
         results['visualization'] = generate_visualizations(
             results, output_dir, args
         )
-    
+
+    results['analyses_requested'] = requested
+    failures = sorted(
+        name for name in requested if results.get(name) is None)
+    if failures:
+        results['analysis_failures'] = failures
+
     return results
 
 
@@ -381,9 +433,12 @@ def run_hydrogen_bond_analysis(exp_path: Path, pred_path: Path,
             - common_bonds: H-bonds present in both structures (shared/conserved)
             - experimental_only_bonds: H-bonds present only in experimental (missing from prediction)
             - predicted_only_bonds: H-bonds present only in predicted (false positives)
-            - prediction_accuracy: Fraction of predicted bonds that are correct (0-1)
-            - conservation_rate: Fraction of experimental bonds preserved in prediction (0-1)
-            - mean_distance_difference: Average distance difference for common bonds (Å)
+            - prediction_accuracy: Fraction of predicted bonds that are correct
+              (0-1; None when the predicted structure produced no bonds)
+            - conservation_rate: Fraction of experimental bonds preserved in
+              prediction (0-1; None when the experimental structure has none)
+            - mean_distance_difference: Average distance difference for common
+              bonds (Å; None when there are no common bonds)
             - critical_interactions_conserved: Conserved critical DNA-binding interactions
             - critical_interactions_total: Total critical interactions analyzed
             - critical_interactions_meets_requirement: Whether ≥3 conserved (verification)
@@ -881,11 +936,31 @@ def _json_safe(obj):
 def generate_batch_report(all_results: list, failed_pairs: list, output_dir: Path):
     """Generate summary report for batch processing"""
     try:
+        # Optional-analysis failure ledger: how many requested pairs each
+        # analysis failed on (round-3 item 2)
+        analysis_names = sorted({
+            name
+            for entry in all_results
+            for name in ((entry.get('results') or {}).get('analyses_requested', [])
+                         + list((entry.get('results') or {}).get('analysis_failures', [])))
+        })
+        analysis_ledger = {
+            name: {
+                'failed_pairs': sum(
+                    1 for entry in all_results
+                    if name in ((entry.get('results') or {}).get('analysis_failures') or ())),
+                'requested_pairs': sum(
+                    1 for entry in all_results
+                    if name in ((entry.get('results') or {}).get('analyses_requested') or ())),
+            }
+            for name in analysis_names
+        }
         report = {
             'summary': {
                 'total_pairs': len(all_results) + len(failed_pairs),
                 'successful': len(all_results),
-                'failed': len(failed_pairs)
+                'failed': len(failed_pairs),
+                'analysis_failures': analysis_ledger,
             },
             'results': _json_safe(all_results),
             'failed_pairs': failed_pairs

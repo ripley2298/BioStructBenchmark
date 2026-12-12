@@ -36,23 +36,22 @@ from biostructbenchmark import __version__
 # are reproducible run-to-run.
 RNG_SEED = 42
 
-# Canonical RMSD quality bands — aligned with biostructbenchmark.cli.
-# interpret_dna_accuracy (the RMSD scale used for CLI reports):
-#   excellent < 2.0 Å, good < 3.0 Å, moderate < 4.5 Å, poor >= 4.5 Å.
-# (DNA *positioning* uses a separate, deliberately looser scale — 3/5/8 Å —
-#  in cli.interpret_dna_positioning, because interface placement errors run
-#  larger; that scale is for a different quantity and stays distinct.)
-RMSD_QUALITY_BANDS: Tuple[Tuple[float, str], ...] = (
-    (2.0, 'excellent'),
-    (3.0, 'good'),
-    (4.5, 'moderate'),
-)
+# Canonical RMSD quality bands — the named scale from biostructbenchmark.cli
+# (RMSD_SCALE_ACCURACY; the constant is imported and used below so the two
+# cannot drift apart). DNA *positioning* uses the separate, deliberately
+# looser RMSD_SCALE_POSITIONING (3/5/8 Å), which is for a different
+# quantity and stays distinct.
+from biostructbenchmark.cli import RMSD_SCALE_ACCURACY, RMSD_SCALE_POSITIONING  # noqa: E402
+
+RMSD_QUALITY_BANDS: Tuple[Tuple[float, str], ...] = tuple(
+    (bound, label) for bound, label in
+    zip(RMSD_SCALE_ACCURACY, ('excellent', 'good', 'moderate')))
 
 RMSD_THRESHOLDS_DISPLAY = {
-    "excellent": "< 2.0 Å",
-    "good": "2.0-3.0 Å",
-    "moderate": "3.0-4.5 Å",
-    "poor": ">= 4.5 Å",
+    "excellent": f"< {RMSD_SCALE_ACCURACY[0]} Å",
+    "good": f"{RMSD_SCALE_ACCURACY[0]}-{RMSD_SCALE_ACCURACY[1]} Å",
+    "moderate": f"{RMSD_SCALE_ACCURACY[1]}-{RMSD_SCALE_ACCURACY[2]} Å",
+    "poor": f">= {RMSD_SCALE_ACCURACY[2]} Å",
 }
 
 

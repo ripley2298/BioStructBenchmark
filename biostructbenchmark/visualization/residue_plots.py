@@ -413,11 +413,15 @@ def create_residue_analysis(residue_data: List[ResidueRMSD], output_dir: Path,
         plt.close(fig)
         output_paths['dashboard'] = dashboard_path
     
-    # Generate summary CSV efficiently  
+    # Generate summary CSV efficiently
     summary_path = output_dir / 'residue_summary.csv'
     pd.DataFrame([{
         'residue_id': r.residue_id, 'chain': r.chain_id, 'position': r.position,
-        'all_atom_rmsd': f'{r.rmsd:.3f}', 'backbone_rmsd': f'{r.backbone_rmsd:.3f}' if r.backbone_rmsd else 'N/A',
+        # backbone_rmsd of 0.0 is a measured zero, not missing: only None
+        # is undefined (the truthiness form printed a genuine 0.0 as N/A)
+        'all_atom_rmsd': f'{r.rmsd:.3f}',
+        'backbone_rmsd': f'{r.backbone_rmsd:.3f}'
+        if r.backbone_rmsd is not None else 'N/A',
         'type': r.molecule_type, 'residue': r.residue_type
     } for r in residue_data]).to_csv(summary_path, index=False)
     

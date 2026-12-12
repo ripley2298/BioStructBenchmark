@@ -1,5 +1,19 @@
 # Gap-Tolerant Alignment Algorithm - Complete Dataset Results
 
+> **⚠️ SUPERSEDED — 2026-12-11. Read with the retractions.**
+> This document is the one that made the flip: its "Previous Results
+> (Artificially Low)" section retracts the **~1.21 Å** mean as biased low by
+> strict matching and reports **5.41 Å** with gap handling fixed. The 2026-12-10
+> doctrine review honored that self-correction and retracted the sibling
+> REAL_DATA and PRODUCTION documents by it. But this document itself was never
+> re-verified after the 2026-12-11 fix branch (2b7197b), which rebuilt the
+> correspondence and alignment code the numbers here were measured against —
+> so the **5.41 Å** figure, like the ~1.21 Å it replaced, describes a code
+> version that no longer exists and must not be cited as current. Recompute
+> against the current tree before any use. The related result documents
+> (REAL_DATA_BATCH_ANALYSIS_RESULTS.md, PRODUCTION_OUTPUT_VERIFICATION.md) are
+> retracted; MANUAL_VERIFICATION_GUIDE.md is superseded.
+
 ## Executive Summary
 
 ✅ **GAP-TOLERANT ALGORITHM SUCCESSFULLY IMPLEMENTED AND TESTED**

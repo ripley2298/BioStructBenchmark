@@ -20,9 +20,11 @@ class Mutation:
     position: int
     wild_type: str  # Original residue
     mutant: str  # Mutated residue
-    local_rmsd: float  # RMSD at mutation site
-    neighbor_rmsd: float  # Average RMSD of neighboring residues
-    impact_score: float  # Calculated impact on structure
+    local_rmsd: Optional[float]  # RMSD at mutation site; None until scored
+    neighbor_rmsd: Optional[float]  # Average of ±2 neighbours; None when no
+    # neighbour has an RMSD (never 0.0 — a fabricated zero reads as a
+    # perfect neighborhood)
+    impact_score: Optional[float]  # Calculated impact on structure; None until scored
     mutation_type: str  # 'conservative', 'non-conservative', 'radical'
 
 
@@ -107,9 +109,10 @@ class MutationAnalyzer:
                         position=position,
                         wild_type=obs_name,
                         mutant=pred_name,
-                        local_rmsd=0.0,  # Will be calculated
-                        neighbor_rmsd=0.0,  # Will be calculated
-                        impact_score=0.0,  # Will be calculated
+                        local_rmsd=None,  # Not yet calculated
+                        neighbor_rmsd=None,  # Not yet calculated (None, not a
+                        # fabricated 0.0 that reads as a perfect neighborhood)
+                        impact_score=None,  # Not yet calculated
                         mutation_type=self._classify_mutation(obs_name, pred_name)
                     )
                     mutations.append(mutation)
@@ -195,9 +198,9 @@ class MutationAnalyzer:
                                 position=position,
                                 wild_type=obs_name,
                                 mutant=pred_name,
-                                local_rmsd=0.0,  # Will be calculated
-                                neighbor_rmsd=0.0,  # Will be calculated
-                                impact_score=0.0,  # Will be calculated
+                                local_rmsd=None,  # Not yet calculated
+                                neighbor_rmsd=None,  # Not yet calculated
+                                impact_score=None,  # Not yet calculated
                                 mutation_type=self._classify_mutation(obs_name, pred_name)
                             )
                             mutations.append(mutation)
@@ -218,7 +221,10 @@ class MutationAnalyzer:
             Dictionary with mutation impact analysis
         """
         if not mutations or not residue_rmsds:
-            return {'total_mutations': 0, 'avg_impact': 0.0}
+            # An empty population has no average; 0.0 there reads as an
+            # impact-free measurement of nothing
+            return {'total_mutations': len(mutations), 'avg_impact': None,
+                    'max_impact': None}
         
         # Create RMSD lookup
         rmsd_map = {}
@@ -241,7 +247,7 @@ class MutationAnalyzer:
                     if neighbor_key in rmsd_map:
                         neighbor_rmsds.append(rmsd_map[neighbor_key])
                 
-                neighbor_rmsd = np.mean(neighbor_rmsds) if neighbor_rmsds else 0.0
+                neighbor_rmsd = float(np.mean(neighbor_rmsds)) if neighbor_rmsds else None
                 
                 # Calculate impact score based on RMSD and mutation type
                 type_multiplier = {
@@ -259,14 +265,21 @@ class MutationAnalyzer:
                 
                 mutation_impacts.append(impact_score)
         
-        # Calculate summary statistics
-        avg_impact = np.mean(mutation_impacts) if mutation_impacts else 0.0
-        max_impact = max(mutation_impacts) if mutation_impacts else 0.0
+        # Calculate summary statistics (None on an empty population —
+        # 0.0 there reads as impact-free)
+        avg_impact = float(np.mean(mutation_impacts)) if mutation_impacts else None
+        max_impact = max(mutation_impacts) if mutation_impacts else None
         
-        # Categorize mutations by impact
-        high_impact = [m for m in mutations if m.impact_score > 5.0]
-        medium_impact = [m for m in mutations if 2.0 < m.impact_score <= 5.0]
-        low_impact = [m for m in mutations if m.impact_score <= 2.0]
+        # Categorize mutations by impact (unscored mutations — impact None —
+        # fall outside every band; also excluded by type analysis, which
+        # drops non-finite values explicitly below)
+        high_impact = [m for m in mutations
+                       if m.impact_score is not None and m.impact_score > 5.0]
+        medium_impact = [m for m in mutations
+                         if m.impact_score is not None
+                         and 2.0 < m.impact_score <= 5.0]
+        low_impact = [m for m in mutations
+                      if m.impact_score is not None and m.impact_score <= 2.0]
         
         return {
             'total_mutations': len(mutations),
@@ -287,7 +300,10 @@ class MutationAnalyzer:
             mut_type = mutation.mutation_type
             if mut_type in type_counts:
                 type_counts[mut_type] += 1
-                type_impacts[mut_type].append(mutation.impact_score)
+                # An unscored mutation (impact None) is not a measured
+                # impact of 0.0; leave it out of the per-type population
+                if mutation.impact_score is not None:
+                    type_impacts[mut_type].append(mutation.impact_score)
         
         # Calculate average impacts
         type_analysis = {}
@@ -295,8 +311,8 @@ class MutationAnalyzer:
             impacts = type_impacts[mut_type]
             type_analysis[mut_type] = {
                 'count': type_counts[mut_type],
-                'avg_impact': np.mean(impacts) if impacts else 0.0,
-                'max_impact': max(impacts) if impacts else 0.0
+                'avg_impact': float(np.mean(impacts)) if impacts else None,
+                'max_impact': max(impacts) if impacts else None
             }
         
         return type_analysis

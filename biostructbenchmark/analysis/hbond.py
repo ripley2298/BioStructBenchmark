@@ -7,13 +7,10 @@ import re
 import numpy as np
 import pandas as pd
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, Set
+from typing import Dict, List, Optional, Tuple
 from dataclasses import dataclass, field
-from collections import defaultdict
-import itertools
 
-from Bio.PDB import Structure, Selection, NeighborSearch
-from Bio.PDB.vectors import Vector
+from Bio.PDB import Selection, NeighborSearch
 from biostructbenchmark.core.io import get_structure
 
 
@@ -118,9 +115,14 @@ class HBondStatistics:
     total_common: int
     total_experimental_only: int
     total_predicted_only: int
-    conservation_rate: float  # fraction of experimental bonds preserved
-    prediction_accuracy: float  # fraction of predicted bonds that are correct
-    mean_distance_difference: float  # for common bonds
+    conservation_rate: Optional[float]  # fraction of experimental bonds
+    # preserved; None when no experimental bonds (an empty population has
+    # no conservation rate — 0.0 there reads as 'nothing conserved')
+    prediction_accuracy: Optional[float]  # fraction of predicted bonds that
+    # are correct; None when no predicted bonds
+    mean_distance_difference: Optional[float]  # for common bonds; None when
+    # there are no common bonds (never 0.0 — a fabricated zero reads as
+    # 'mean bias zero over an empty set')
     protein_to_dna_bonds: Dict[str, int]  # experimental vs predicted counts
     dna_to_protein_bonds: Dict[str, int]  # experimental vs predicted counts
 
@@ -629,13 +631,15 @@ class HBondAnalyzer:
         total_exp_only = len(comparison.experimental_only)
         total_pred_only = len(comparison.predicted_only)
         
-        # Calculate conservation rate and prediction accuracy
-        conservation_rate = total_common / total_exp if total_exp > 0 else 0.0
-        prediction_accuracy = total_common / total_pred if total_pred > 0 else 0.0
-        
-        # Calculate mean distance difference for common bonds
+        # Calculate conservation rate and prediction accuracy (None when
+        # the population is empty — an undefined rate is not 0.0)
+        conservation_rate = (total_common / total_exp) if total_exp > 0 else None
+        prediction_accuracy = (total_common / total_pred) if total_pred > 0 else None
+
+        # Calculate mean distance difference for common bonds (None when
+        # there are no common bonds)
         distance_diffs = list(comparison.bond_distance_differences.values())
-        mean_distance_diff = np.mean(distance_diffs) if distance_diffs else 0.0
+        mean_distance_diff = float(np.mean(distance_diffs)) if distance_diffs else None
         
         # Count directional bonds
         protein_to_dna_exp = sum(1 for hb in comparison.experimental_bonds 
@@ -779,11 +783,27 @@ class HBondAnalyzer:
         """Export detailed hydrogen bond information"""
         
         data = []
-        
-        # Common bonds
+
+        # Common bonds. Every common bond must carry its match tier
+        # (docstring promise on HBondComparison.match_tiers): a consumer
+        # has to be able to tell a correspondence match from a
+        # type-and-atom fallback one.
         for exp_hb, pred_hb in comparison.common_bonds:
+            match_tier = (
+                comparison.match_tiers.get(exp_hb.bond_id)
+                or comparison.match_tiers.get(f"{exp_hb.bond_id}~loose")
+                or comparison.match_tiers.get(
+                    f"{exp_hb.bond_id}~{pred_hb.bond_id}")
+            )
+            if match_tier is None:
+                raise ValueError(
+                    f"common bond {exp_hb.bond_id} has no match_tier; "
+                    f"(exp, pred) pairs added to common_bonds must be "
+                    f"labeled in match_tiers"
+                )
             data.append({
                 'bond_type': 'common',
+                'match_tier': match_tier,
                 'donor_atom_exp': exp_hb.donor_atom,
                 'acceptor_atom_exp': exp_hb.acceptor_atom,
                 'donor_residue_exp': exp_hb.donor_residue,

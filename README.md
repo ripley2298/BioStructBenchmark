@@ -508,11 +508,25 @@ grep -v "HOH\|HETATM" input.pdb > cleaned.pdb
 
 ### 3. Interpreting Results
 
-#### RMSD Thresholds (both all-atom and backbone)
-- < 2.0 Å: Excellent (near-experimental accuracy)
-- 2.0-3.5 Å: Good (reliable for most analyses)
-- 3.5-5.0 Å: Moderate (useful with caution)
-- \> 5.0 Å: Poor (significant deviations)
+#### RMSD quality scales (named in `biostructbenchmark.cli`)
+
+Two measures carry deliberately different bands; each is a named constant
+in `biostructbenchmark.cli` (`RMSD_SCALE_POSITIONING`, `RMSD_SCALE_ACCURACY`),
+and there is no third scale:
+
+- **Interface positioning** (`interpret_dna_positioning`, on
+  `RMSD_SCALE_POSITIONING`) — how the DNA sits relative to the protein
+  frame; interface placement errors run larger:
+  - < 3.0 Å: Excellent (accurate DNA-protein interface prediction)
+  - 3.0-5.0 Å: Good (minor interface positioning errors)
+  - 5.0-8.0 Å: Moderate (significant interface errors)
+  - \> 8.0 Å: Poor (DNA positioning is unreliable)
+- **Standalone DNA geometry** (`interpret_dna_accuracy`, on
+  `RMSD_SCALE_ACCURACY`) — superposed DNA RMSD:
+  - < 2.0 Å: Excellent (near-crystallographic accuracy)
+  - 2.0-3.0 Å: Good (minor geometric distortions)
+  - 3.0-4.5 Å: Moderate (noticeable structural deviations)
+  - \> 4.5 Å: Poor (major geometric errors)
 
 #### Critical Interaction Assessment ⭐
 - **Conservation Rate (vs DNA-binders)**: 

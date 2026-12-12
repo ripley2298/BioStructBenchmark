@@ -41,6 +41,11 @@ class DSSRParameters:
     major_groove_width: Optional[float] = None  # Angstroms, measured; None if unavailable
     minor_groove_width: Optional[float] = None  # Angstroms, measured; None if unavailable
     stacking_energy: Optional[float] = None  # kcal/mol (measured where DSSR provides it; documented estimate otherwise; None if no stacking data)
+    stacking_energy_provenance: Optional[str] = None  # how stacking_energy came to be: 'measured' (direct DSSR energy, including a measured absence of stacks),
+    # 'overlap-estimate'/'composition-estimate' (documented approximations),
+    # or a '/'-join when mixed estimates feed the same mean; None = no value.
+    # Exported beside the value so an estimate cannot pass in the CSV as if
+    # it were measured (round-3 residual, 2026-12-11).
     
     def to_dict(self) -> Dict:
         """Convert to dictionary for DataFrame creation"""
@@ -51,7 +56,8 @@ class DSSRParameters:
             'Twist(°)': self.helical_twist,
             'MajorGroove(Å)': self.major_groove_width,
             'MinorGroove(Å)': self.minor_groove_width,
-            'StackingEnergy(kcal/mol)': self.stacking_energy
+            'StackingEnergy(kcal/mol)': self.stacking_energy,
+            'StackingEnergyProvenance': self.stacking_energy_provenance or 'none'
         }
 
 
@@ -163,9 +169,12 @@ class DSSRAnalyzer:
             # Extract groove dimensions
             major_groove_width, minor_groove_width = self._extract_groove_widths(dssr_data)
             
-            # Extract stacking energy
-            stacking_energy = self._extract_stacking_energy(dssr_data)
-            
+            # Extract stacking energy (value, provenance): the provenance
+            # travels with the value into every export so an estimate
+            # cannot pass as a measurement
+            stacking_energy, stacking_provenance = \
+                self._extract_stacking_energy(dssr_data)
+
             return DSSRParameters(
                 structure_name=structure_name,
                 structure_type=structure_type,
@@ -173,7 +182,8 @@ class DSSRAnalyzer:
                 helical_twist=helical_twist,
                 major_groove_width=major_groove_width,
                 minor_groove_width=minor_groove_width,
-                stacking_energy=stacking_energy
+                stacking_energy=stacking_energy,
+                stacking_energy_provenance=stacking_provenance
             )
             
         except Exception as e:
@@ -279,26 +289,40 @@ class DSSRAnalyzer:
             warnings.warn(f"Could not extract groove widths from DSSR output: {e}")
             return None, None
     
-    def _extract_stacking_energy(self, dssr_data: Dict) -> Optional[float]:
-        """Extract average base stacking energy.
+    def _extract_stacking_energy(self, dssr_data: Dict) -> Tuple[Optional[float], Optional[str]]:
+        """Extract average base stacking energy as (value, provenance).
 
         Distinguishes a measured absence of stacking (DSSR reports a 'stacks'
-        section that is empty → 0.0) from missing data (no 'stacks' section →
-        None). Where DSSR provides no direct energy, the value is a documented
-        composition/overlap estimate, not a measurement.
+        section that is empty → (0.0, 'measured')) from missing data (no
+        'stacks' section → (None, None)). Where DSSR provides no direct
+        energy, the value is an estimate and the provenance says so:
+        'overlap-estimate' (overlap_area · −0.5) or 'composition-estimate'
+        (GC/AT base-composition tiers); a mean fed by both measured and
+        estimated entries carries a '/'-join naming every source. The
+        provenance travels with the value into the export, so a consumer
+        never has to guess that the number is a measurement (round-3
+        residual, 2026-12-11).
+
+        Returns:
+            (value, provenance): both None when DSSR output carries no
+            stacking section; (0.0, 'measured') when DSSR ran and
+            measured an absence of stacks.
         """
         try:
             if 'stacks' not in dssr_data:
-                return None  # No stacking data at all — undefined, not zero
+                return None, None  # No stacking data at all — undefined, not zero
 
             stacking_energies = []
+            origins = set()
             for stack in dssr_data['stacks']:
                 if 'energy' in stack:
                     # Direct energy measurement available
                     stacking_energies.append(stack['energy'])
+                    origins.add('measured')
                 elif 'overlap_area' in stack:
                     # Estimate energy from overlap area (rough approximation)
                     stacking_energies.append(stack['overlap_area'] * -0.5)
+                    origins.add('overlap-estimate')
                 elif 'num_nts' in stack and stack['num_nts'] > 1:
                     # Estimate based on number of stacked nucleotides
                     # Different base combinations have different stacking energies
@@ -316,16 +340,19 @@ class DSSRAnalyzer:
                             stacking_energies.append(-9.5)   # Mixed
                     else:
                         stacking_energies.append(-9.0)  # General estimate
+                    origins.add('composition-estimate')
 
             # DSSR ran and reported stacking analysis, but found no stacks:
             # a measured absence of stacking interactions.
             if not stacking_energies:
-                return 0.0
+                return 0.0, 'measured'
 
-            return float(np.mean(stacking_energies))
+            if origins == {'measured'}:
+                return float(np.mean(stacking_energies)), 'measured'
+            return float(np.mean(stacking_energies)), '/'.join(sorted(origins))
         except (KeyError, TypeError, ValueError) as e:
             warnings.warn(f"Could not extract stacking energy from DSSR output: {e}")
-            return None
+            return None, None
     
     def compare_structures(self, experimental_pdbs: List[Union[str, Path]], 
                           predicted_pdbs: List[Union[str, Path]]) -> Tuple[pd.DataFrame, Dict]:
@@ -384,9 +411,11 @@ class DSSRAnalyzer:
             
             if len(exp_values) > 0 and len(pred_values) > 0:
                 exp_mean = np.mean(exp_values)
-                exp_std = np.std(exp_values, ddof=1) if len(exp_values) > 1 else 0.0
+                # A one-population std is undefined (ddof=1 divides by 0);
+                # it is not 0.0, which would read as 'no spread measured'
+                exp_std = float(np.std(exp_values, ddof=1)) if len(exp_values) > 1 else None
                 pred_mean = np.mean(pred_values)
-                pred_std = np.std(pred_values, ddof=1) if len(pred_values) > 1 else 0.0
+                pred_std = float(np.std(pred_values, ddof=1)) if len(pred_values) > 1 else None
                 difference = pred_mean - exp_mean
                 
                 # Check for significant deviations
@@ -419,7 +448,11 @@ class DSSRAnalyzer:
     def _print_comparison_report(self, stats: Dict) -> None:
         """Print formatted comparison report to console"""
         def format_value_for_param(value, param):
-            """Format values appropriately based on parameter type"""
+            """Format values appropriately based on parameter type.
+            None (undefined — empty or single-point population) is not a
+            number and never formats as one."""
+            if value is None:
+                return 'n/a'
             if 'Pairs' in param:
                 return f"{value:.0f}"  # Integer for base pairs
             elif 'Twist' in param:
